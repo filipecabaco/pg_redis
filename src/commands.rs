@@ -475,8 +475,9 @@ pub mod sql {
     pub static HGETALL: LazyLock<[String; NUM_DBS]> = LazyLock::new(|| {
         arr(|db| {
             format!(
-                "SELECT field, value FROM redis.hash_{db} WHERE key=$1 AND {} ORDER BY seq",
-                live(db)
+                "SELECT field, value FROM redis.hash_{db} WHERE key=$1 AND {} ORDER BY {}",
+                live(db),
+                crate::hfe::ORDER
             )
         })
     });
@@ -484,8 +485,9 @@ pub mod sql {
     pub static HKEYS: LazyLock<[String; NUM_DBS]> = LazyLock::new(|| {
         arr(|db| {
             format!(
-                "SELECT field FROM redis.hash_{db} WHERE key=$1 AND {} ORDER BY seq",
-                live(db)
+                "SELECT field FROM redis.hash_{db} WHERE key=$1 AND {} ORDER BY {}",
+                live(db),
+                crate::hfe::ORDER
             )
         })
     });
@@ -493,8 +495,9 @@ pub mod sql {
     pub static HVALS: LazyLock<[String; NUM_DBS]> = LazyLock::new(|| {
         arr(|db| {
             format!(
-                "SELECT value FROM redis.hash_{db} WHERE key=$1 AND {} ORDER BY seq",
-                live(db)
+                "SELECT value FROM redis.hash_{db} WHERE key=$1 AND {} ORDER BY {}",
+                live(db),
+                crate::hfe::ORDER
             )
         })
     });
@@ -906,6 +909,13 @@ pub enum Command {
         key: Vec<u8>,
         count: Option<i64>,
         withvalues: bool,
+    },
+    /// The nine field-TTL commands (`hfe.rs`): the key, and the rest of the
+    /// line, which Redis reads only once the key's type has passed.
+    HFieldTtl {
+        op: crate::hfe::Op,
+        key: Vec<u8>,
+        args: Vec<Vec<u8>>,
     },
     SInterCard {
         keys: Vec<Vec<u8>>,
@@ -1426,7 +1436,9 @@ pub(crate) enum KeyDump {
     String(Vec<u8>),
     List(Vec<Vec<u8>>),
     Set(Vec<Vec<u8>>, Enc),
-    Hash(Vec<(Vec<u8>, Vec<u8>)>, Enc),
+    /// The fields, the encoding, and each field's deadline in ms since the
+    /// epoch, 0 for none — empty when no field has one.
+    Hash(Vec<(Vec<u8>, Vec<u8>)>, Enc, Vec<i64>),
     Zset(Vec<(Vec<u8>, f64)>, Enc),
     /// A stream's serialised value — see `stream.rs`.
     Stream(Vec<u8>),
@@ -2087,6 +2099,15 @@ impl Command {
                     payload,
                     idletime,
                     freq,
+                })
+            }
+            "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HTTL" | "HPTTL"
+            | "HEXPIRETIME" | "HPEXPIRETIME" | "HPERSIST" => {
+                let op = crate::hfe::Op::from_name(&cmd).ok_or_else(|| wrong_arity(&cmd))?;
+                Ok(Command::HFieldTtl {
+                    op,
+                    key: bytes_arg(args, 0, &cmd)?,
+                    args: args[1..].to_vec(),
                 })
             }
             "HRANDFIELD" => {
@@ -2887,8 +2908,18 @@ impl Command {
         if self.may_grow() && !crate::evict::make_room() {
             return mem_out_of_memory();
         }
+        // A hash's fields past their deadline go before anything reads it,
+        // as the memory engine's lookups remove them (`hfe.rs`). Nothing to
+        // look for while no table of the database holds a deadline.
+        if crate::storage::slot(db).is_none() && crate::hfe::sql_live(db) {
+            crate::hfe::reap_keys(client, db, &self.field_ttl_keys());
+        }
         let access = crate::access::mode(self, crate::tracking::origin());
-        crate::access::with_mode(access, || self.execute_scoped(client, db))
+        let r = crate::access::with_mode(access, || self.execute_scoped(client, db));
+        // What this command's lookups in shared memory removed (`COPY`,
+        // `DUMP`, which run here).
+        crate::hfe::report(db, &crate::memdb::take_reaped_fields());
+        r
     }
 
     fn execute_scoped(&self, client: &mut SpiClient<'_>, db: u8) -> Response {
@@ -3005,6 +3036,7 @@ impl Command {
             self,
             Command::SMisMember { .. }
                 | Command::HMGet { .. }
+                | Command::HFieldTtl { .. }
                 | Command::ZMScore { .. }
                 | Command::CollectionScan { .. }
         ) || self.typed_keys().len() > 1
@@ -3060,7 +3092,8 @@ impl Command {
             ),
             kind => {
                 // In the collection's order, with its encoding row: a set's
-                // and a hash's by `seq`, a sorted set's by score.
+                // by `seq`, a hash's as `hfe::ORDER` keeps it, a sorted
+                // set's by score.
                 let enc_col = format!("(SELECT encoding FROM redis.encoding_{db} WHERE key = $1)");
                 let sql = match kind {
                     KeyKind::List => format!(
@@ -3075,14 +3108,18 @@ impl Command {
                         "SELECT member, score, NULL::bytea, {enc_col} \
                          FROM redis.zset_{db} WHERE key = $1 ORDER BY score, member"
                     ),
+                    // With each field's deadline, in a listpackex's order.
                     _ => format!(
-                        "SELECT field, NULL::float8, value, {enc_col} \
-                         FROM redis.hash_{db} WHERE key = $1 ORDER BY seq"
+                        "SELECT field, NULL::float8, value, {enc_col}, {ms} \
+                         FROM redis.hash_{db} WHERE key = $1 ORDER BY {order}",
+                        ms = crate::hfe::MS,
+                        order = crate::hfe::ORDER,
                     ),
                 };
                 let tbl = client.select_kept(&sql, &[key.into()]).ok()?;
                 let mut items: Vec<DumpRow> = Vec::new();
                 let mut row_enc = None;
+                let mut ttls: Vec<i64> = Vec::new();
                 for row in tbl {
                     let Ok(Some(a)) = row.get::<Vec<u8>>(1) else {
                         continue;
@@ -3090,7 +3127,13 @@ impl Command {
                     let score = row.get::<f64>(2).ok().flatten();
                     let value = row.get::<Vec<u8>>(3).ok().flatten();
                     row_enc = row.get::<i16>(4).ok().flatten().and_then(Enc::from_code);
+                    if kind == KeyKind::Hash {
+                        ttls.push(row.get::<i64>(5).ok().flatten().unwrap_or(0));
+                    }
                     items.push((a, score, value));
+                }
+                if ttls.iter().all(|t| *t == 0) {
+                    ttls.clear();
                 }
                 match kind {
                     KeyKind::List => KeyDump::List(items.into_iter().map(|(a, _, _)| a).collect()),
@@ -3121,7 +3164,7 @@ impl Command {
                             .flat_map(|(f, v)| [f.as_slice(), v.as_slice()])
                             .collect();
                         let enc = crate::store::natural_enc(KeyKind::Hash, row_enc, &flat);
-                        KeyDump::Hash(pairs, enc)
+                        KeyDump::Hash(pairs, enc, ttls)
                     }
                 }
             }
@@ -3194,22 +3237,36 @@ impl Command {
                 let vals: Vec<Option<Vec<u8>>> = items.iter().map(|v| Some(v.clone())).collect();
                 let _ = client.update_kept(&sql, &[key.into(), vals.into(), row.into()]);
             }
-            KeyDump::Hash(pairs, enc) => {
+            // A field with a deadline keeps it. Those take their `seq` in
+            // reverse, which `hfe::ORDER` reads back in the dump's order.
+            KeyDump::Hash(pairs, enc, at) => {
                 let row =
                     crate::store::enc_row(crate::memdb::KeyKind::Hash, *enc, false).map(Enc::code);
+                if at.iter().any(|t| *t > 0) {
+                    crate::hfe::mark(db);
+                }
                 let sql = format!(
-                    "WITH ins AS (INSERT INTO redis.hash_{db} (key, field, value) \
-                                  SELECT $1, f, v FROM unnest($2::bytea[], $3::bytea[]) \
-                                         WITH ORDINALITY AS t(f, v, i) \
-                                  ORDER BY i \
-                                  ON CONFLICT (key, field) DO UPDATE SET value = EXCLUDED.value), \
+                    "WITH ins AS (INSERT INTO redis.hash_{db} (key, field, value, expires_at) \
+                                  SELECT $1, f, v, CASE WHEN t > 0 THEN {ts} END \
+                                  FROM unnest($2::bytea[], $3::bytea[], $5::bigint[]) \
+                                         WITH ORDINALITY AS u(f, v, t, i) \
+                                  ORDER BY CASE WHEN t > 0 THEN -i ELSE i END \
+                                  ON CONFLICT (key, field) DO UPDATE \
+                                  SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at), \
                           {} \
                      SELECT 1",
-                    crate::store::enc_write_ctes(db, 1, 4)
+                    crate::store::enc_write_ctes(db, 1, 4),
+                    ts = "(timestamptz 'epoch' + t * interval '1 millisecond')",
                 );
                 let fs: Vec<Option<Vec<u8>>> = pairs.iter().map(|(f, _)| Some(f.clone())).collect();
                 let vs: Vec<Option<Vec<u8>>> = pairs.iter().map(|(_, v)| Some(v.clone())).collect();
-                let _ = client.update_kept(&sql, &[key.into(), fs.into(), vs.into(), row.into()]);
+                let ts: Vec<Option<i64>> = (0..pairs.len())
+                    .map(|i| Some(at.get(i).copied().unwrap_or(0)))
+                    .collect();
+                let _ = client.update_kept(
+                    &sql,
+                    &[key.into(), fs.into(), vs.into(), row.into(), ts.into()],
+                );
             }
             KeyDump::Zset(pairs, enc) => {
                 let row =
@@ -3680,6 +3737,7 @@ impl Command {
             | Command::HIncrBy { .. }
             | Command::HIncrByFloat { .. }
             | Command::HRandField { .. }
+            | Command::HFieldTtl { .. }
             | Command::SAdd { .. }
             | Command::SRem { .. }
             | Command::SIsMember { .. }
@@ -3798,6 +3856,7 @@ impl Command {
                             crate::server::bump_flush_epoch(d);
                             crate::server::bump_swap_epoch(d);
                         }
+                        crate::hfe::swapped(*a, *b);
                         crate::dirty::force(crate::dirty::of_op(op, &Response::Ok));
                         Response::Ok
                     }
@@ -4108,6 +4167,7 @@ impl Command {
         // (`src/dblock.rs`).
         // Whatever an earlier caller left unreported is not this command's.
         crate::memdb::take_reaped();
+        crate::memdb::take_reaped_fields();
         crate::memdb::pause_expiry(crate::server::paused());
         let ran = crate::access::with_mode(access, || {
             crate::shm::with_db(slot, |m| {
@@ -4128,6 +4188,8 @@ impl Command {
                 crate::notify::emit(flags, crate::notify::EXPIRED, "expired", key, db);
             }
         }
+        // And the hashes whose fields expired on the way.
+        crate::hfe::report(db, &crate::memdb::take_reaped_fields());
         match ran {
             Ok(Some(r)) => r,
             Ok(None) => self.execute_mem_rest(db),
@@ -4261,6 +4323,7 @@ impl Command {
             | Command::HIncrBy { key, .. }
             | Command::HIncrByFloat { key, .. }
             | Command::HRandField { key, .. }
+            | Command::HFieldTtl { key, .. }
             | Command::HSetNx { key, .. } => one(key, HASH),
             Command::CollectionScan { key, kind, .. } => one(
                 key,
@@ -4325,6 +4388,52 @@ impl Command {
 
             _ => vec![],
         }
+    }
+
+    /// The keys this command looks up, as far as a hash with fields past
+    /// their deadline could be among them: on the tables those fields are
+    /// removed before it runs (`hfe::reap_keys`), as the memory engine
+    /// removes them on every lookup.
+    fn field_ttl_keys(&self) -> Vec<&[u8]> {
+        // The hash commands' keys, and the keys of the commands that take
+        // any type and look at whether it is there or what it holds.
+        let mut keys: Vec<&[u8]> = self
+            .typed_keys()
+            .into_iter()
+            .filter(|(_, kinds)| kinds.contains(&crate::memdb::KeyKind::Hash))
+            .map(|(k, _)| k)
+            .collect();
+        match self {
+            Command::Exists { keys: named }
+            | Command::Touch { keys: named }
+            | Command::Del { keys: named }
+            | Command::Unlink { keys: named } => {
+                keys.extend(named.iter().map(Vec::as_slice));
+            }
+            Command::Type { key }
+            | Command::Ttl { key }
+            | Command::PTtl { key }
+            | Command::ExpireTime { key }
+            | Command::PExpireTime { key }
+            | Command::Expire { key, .. }
+            | Command::PExpire { key, .. }
+            | Command::ExpireAt { key, .. }
+            | Command::PExpireAt { key, .. }
+            | Command::Persist { key }
+            | Command::Dump { key }
+            | Command::Restore { key, .. }
+            | Command::MemoryUsage { key }
+            | Command::ObjectEncoding { key }
+            | Command::ObjectAccess { key, .. } => keys.push(key),
+            Command::Copy { src, dst, .. } => keys.extend([src.as_slice(), dst.as_slice()]),
+            Command::Rename { key, newkey } | Command::RenameNx { key, newkey } => {
+                keys.extend([key.as_slice(), newkey.as_slice()]);
+            }
+            _ => {}
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// Drop this command's keys if their deadline has passed, before it reads
@@ -4546,6 +4655,7 @@ impl Command {
                     | Command::FlushDb { .. }
                     | Command::FlushAll { .. }
             )
+            && !matches!(self, Command::HFieldTtl { op, .. } if !op.may_grow())
     }
 
     pub fn write_keys(&self) -> Vec<&[u8]> {
@@ -4608,6 +4718,7 @@ impl Command {
                 vec![key.as_slice(), newkey.as_slice()]
             }
             Command::Copy { dst, .. } => vec![dst.as_slice()],
+            Command::HFieldTtl { op, key, .. } if op.writes() => vec![key.as_slice()],
             Command::Stream(c) | Command::StreamRead { cmd: c, .. } if c.writes() => c.keys(),
             Command::Restore { key, .. } => vec![key.as_slice()],
             Command::LMove { src, dst, .. } => vec![src.as_slice(), dst.as_slice()],
@@ -6520,7 +6631,7 @@ mod tests {
                         .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
             })
             .collect();
-        assert!(named.len() > 8, "only {} absences named", named.len());
+        assert!(named.len() >= 7, "only {} absences named", named.len());
         for cmd in &named {
             let err = Command::parse(vec![cmd.as_bytes().to_vec()])
                 .err()
@@ -6565,6 +6676,9 @@ mod tests {
             "OBJECT",
             "HRANDFIELD",
             "HINCRBYFLOAT",
+            "HEXPIRE",
+            "HPEXPIRETIME",
+            "HPERSIST",
             "SINTERCARD",
             "RPOPLPUSH",
             "FLUSHDB",

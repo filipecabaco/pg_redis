@@ -370,6 +370,10 @@ fn command_events(cmd: &Command, db: u8, resp: &Response) -> Vec<(u32, &'static 
         Command::HDel { key, .. } if int(resp) > 0 => one(HASH, "hdel", key),
         Command::HIncrBy { key, .. } => one(HASH, "hincrby", key),
         Command::HIncrByFloat { key, .. } => one(HASH, "hincrbyfloat", key),
+        Command::HFieldTtl { op, key, .. } => match crate::hfe::event(*op, resp) {
+            Some(event) => one(HASH, event, key),
+            None => none(),
+        },
         // ── sorted sets ──
         Command::ZAdd {
             key, incr: true, ..

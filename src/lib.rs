@@ -18,6 +18,7 @@ pub(crate) mod evict;
 #[cfg(test)]
 mod fuzz;
 pub(crate) mod geo;
+pub(crate) mod hfe;
 pub(crate) mod hll;
 pub(crate) mod keystats;
 pub(crate) mod latency;
@@ -1683,6 +1684,59 @@ mod tests {
         // A field named twice stays where it was first named.
         run_line("HSET n x 1 y 2 x 3");
         assert_eq!(order_bulks(run_line("HGETALL n")), ["x", "3", "y", "2"]);
+        clear_order_db();
+    }
+
+    /// Field TTLs on the tables: a listpackex's encoding row and its order,
+    /// fields with a TTL first, soonest first; HPERSIST and a write move a
+    /// field last; a time already past deletes; DUMP carries them.
+    #[pg_test]
+    fn hash_field_ttls_on_tables_keep_a_listpackex_in_order() {
+        let ints = |r: crate::commands::Response| match r {
+            crate::commands::Response::IntegerArray(v) => v,
+            other => panic!("not an integer array: {other:?}"),
+        };
+        clear_order_db();
+        run_line("HSET h a 1 b 2 c 3");
+        assert_eq!(ints(run_line("HTTL h FIELDS 2 a x")), [-1, -2]);
+        assert_eq!(ints(run_line("HEXPIRE h 100 FIELDS 2 c x")), [1, -2]);
+        assert_eq!(order_encoding("h"), "listpackex");
+        assert_eq!(order_row(ORDER_DB, "h"), Some(5));
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["c", "a", "b"]);
+        assert_eq!(ints(run_line("HEXPIRE h 50 FIELDS 1 b")), [1]);
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["b", "c", "a"]);
+        assert_eq!(ints(run_line("HTTL h FIELDS 3 b c a")), [50, 100, -1]);
+        assert_eq!(ints(run_line("HEXPIRE h 10 NX FIELDS 2 c a")), [0, 1]);
+        assert_eq!(ints(run_line("HPERSIST h FIELDS 2 a a")), [1, -1]);
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["b", "c", "a"]);
+        assert_eq!(ints(run_line("HPERSIST h FIELDS 1 b")), [1]);
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["c", "a", "b"]);
+        run_line("HSET h c 9");
+        assert_eq!(ints(run_line("HTTL h FIELDS 1 c")), [-1]);
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["a", "b", "c"]);
+        // DUMP writes the TTLs, RESTORE reads them back, in order.
+        assert_eq!(ints(run_line("HEXPIRE h 100 FIELDS 1 b")), [1]);
+        let crate::commands::Response::BulkString(payload) = run_line("DUMP h") else {
+            panic!("DUMP gave no payload");
+        };
+        run_order_argv(vec![
+            b"RESTORE".to_vec(),
+            b"copy".to_vec(),
+            b"0".to_vec(),
+            payload,
+        ]);
+        assert_eq!(order_bulks(run_line("HKEYS copy")), ["b", "a", "c"]);
+        assert_eq!(ints(run_line("HTTL copy FIELDS 2 b a")), [100, -1]);
+        assert_eq!(order_encoding("copy"), "listpackex");
+        // A time already past deletes; the last field takes the hash and
+        // its encoding row.
+        assert_eq!(ints(run_line("HPEXPIREAT h 1 FIELDS 2 a a")), [2, -2]);
+        assert_eq!(ints(run_line("HEXPIRE h 0 FIELDS 2 b c")), [2, 2]);
+        assert!(matches!(
+            run_line("EXISTS h"),
+            crate::commands::Response::Integer(0)
+        ));
+        assert_eq!(order_row(ORDER_DB, "h"), None);
         clear_order_db();
     }
 

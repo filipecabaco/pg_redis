@@ -81,8 +81,8 @@ survive the restart, so for it there is nothing left to move.
 A key is moved with the same serialisation `DUMP` and `RESTORE` use, which
 round-trips every type including streams. Its deadline is carried alongside,
 and so are a hash's, set's or sorted set's encoding and order
-([Order and encodings](IMPLEMENTATION.md#order-and-encodings)), so the key is
-the same collection in B:
+([Order and encodings](IMPLEMENTATION.md#order-and-encodings)) and a hash's
+field TTLs, so the key is the same collection in B:
 
 - If the key is live in **B**, B is authoritative. Any copy left in A is
   deleted.

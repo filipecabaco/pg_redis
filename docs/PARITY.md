@@ -7,6 +7,9 @@
     [differences list on the home page](index.md#differences). Current
     numbers: pg_redis accepts 237 of Redis 7.2's 242 commands, and none of the
     2,464 replies the parity harness compares differ from x86-64 Redis 7.2.
+    It also accepts Redis 7.4's nine hash-field TTL commands
+    ([Beyond 7.2](#beyond-72-hash-field-ttls)), which a harness against 7.2
+    cannot compare.
 
 What is left between pg_redis and Redis, why the headline number does not say
 so, and what has to be decided before the next block of work starts.
@@ -109,6 +112,36 @@ differential harness can do, and neither is a flaw in this one:
 The gate is worth keeping and can be trusted for what it covers. It does not
 measure coverage, and this page exists because nothing else did.
 
+
+## Beyond 7.2: hash-field TTLs
+
+Redis 7.4's `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`,
+`HEXPIRETIME`, `HPEXPIRETIME` and `HPERSIST` are implemented on both halves,
+from Redis 7.4.9's `t_hash.c`: the `FIELDS numfields` syntax and its errors in
+Redis's order, `NX`/`XX`/`GT`/`LT`, the per-field replies, the `listpackex`
+encoding and its deadline order, the `hexpire`, `hexpired`, `hdel` and
+`hpersist` events, `expired_subkeys`, and the 7.4 `DUMP` payload types. Their
+`COMMAND` entries come from Valkey 9.2.1's command files, which
+`scripts/gen_redis_tables.exs` reads from a Valkey tree fetched at that tag. The parity harness runs against 7.2, which
+lacks them, so `docker/e2e/index.test.ts` is what checks them, on both halves,
+until the harness moves to 7.4.
+
+Known differences from 7.4, by design ([Commands](commands.md#hashes)):
+
+- **A field past its TTL is gone at once.** Redis keeps it until a lookup of
+  that field or its expiry cycle reclaims it, so for that window its `HLEN`
+  counts it, `HDEL` and `HSET` find it, and a hash whose every field has
+  passed still `EXISTS`. Here every lookup of a hash removes its due fields
+  first. The events are the same; they can come a little earlier.
+- **Lazy expiry removes all of a hash's due fields at once**, raising one
+  `hexpired`, where Redis's `HGET` of one due field removes that field.
+- **INFO keyspace has no `subexpiry`**, the count of hashes with field TTLs
+  that 7.4 added to each database's line; `INFO stats` does have
+  `expired_subkeys`.
+- **`DUMP` stamps its payloads 11**, the version this server reports, also
+  for the 7.4 payload types a hash with field TTLs needs. Redis 7.4 restores
+  them; a payload stamped 12, which any 7.4 writes, is still refused here as
+  7.2 refuses it.
 
 ## Tier 1 — commands we have that behave differently
 

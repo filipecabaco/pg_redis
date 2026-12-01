@@ -14,9 +14,13 @@
 //! sorted sets of older servers, and the stream formats of 5.0 and 7.0. A
 //! payload restores in the encoding Redis's `rdbLoadObject` would give it.
 //!
+//! A hash with field TTLs (Redis 7.4's `HEXPIRE`) has no 7.2 form: it is
+//! written in the types 7.4 gave it, a listpackex or a hash table with its
+//! deadlines, and read back from them.
+//!
 //! The version footer is 11 — what Redis 7.2.5, the version this server
-//! reports, writes — and anything newer is refused, exactly as 7.2.5 refuses
-//! it. So a payload from a 7.4 server fails here with the same error it would
+//! reports, writes, also on those 7.4 types, which 7.4 restores — and
+//! anything newer is refused, exactly as 7.2.5 refuses it. So a payload from a 7.4 server fails here with the same error it would
 //! get replaying into 7.2, and one of ours restores into a real 7.2
 //! unmodified. Formats 7.2 accepts only for pre-7 compatibility — ziplists,
 //! zipmaps, v1 quicklists — are refused as a bad format rather than
@@ -49,6 +53,14 @@ const TYPE_LIST_QUICKLIST_2: u8 = 18;
 const TYPE_STREAM_LISTPACKS_2: u8 = 19;
 const TYPE_SET_LISTPACK: u8 = 20;
 const TYPE_STREAM_LISTPACKS_3: u8 = 21;
+/// Redis 7.4's hashes with field TTLs: a hash table's, each field behind its
+/// deadline, and a listpackex, triplets of field, value and deadline. The
+/// GA forms lead with the soonest deadline; 7.4's release candidates wrote
+/// the `_PRE_GA` forms, without it and with absolute deadlines.
+const TYPE_HASH_METADATA_PRE_GA: u8 = 22;
+const TYPE_HASH_LISTPACK_EX_PRE_GA: u8 = 23;
+const TYPE_HASH_METADATA: u8 = 24;
+const TYPE_HASH_LISTPACK_EX: u8 = 25;
 
 const QUICKLIST_NODE_PLAIN: u64 = 1;
 const QUICKLIST_NODE_PACKED: u64 = 2;
@@ -308,6 +320,12 @@ fn intset_build(items: &[Vec<u8>]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The soonest field deadline, ms, 0 for none: what a hash with field TTLs
+/// writes ahead of its fields (`hashTypeGetMinExpire`).
+fn soonest(at: &[i64]) -> i64 {
+    at.iter().copied().filter(|t| *t > 0).min().unwrap_or(0)
+}
+
 /// One key's value as a `RESTORE`-ready payload: object, version, CRC.
 pub fn serialize(dump: &KeyDump) -> Vec<u8> {
     let mut out = Vec::new();
@@ -343,7 +361,24 @@ pub fn serialize(dump: &KeyDump) -> Vec<u8> {
                 }
             }
         },
-        KeyDump::Hash(pairs, Enc::Listpack) => {
+        // A listpackex keeps its fields in deadline order, each with its
+        // deadline after its value (0 for none), behind the soonest.
+        KeyDump::Hash(pairs, enc, at)
+            if enc.is_listpack() && (*enc == Enc::ListpackEx || !at.is_empty()) =>
+        {
+            out.push(TYPE_HASH_LISTPACK_EX);
+            out.extend_from_slice(&soonest(at).to_le_bytes());
+            let flat: Vec<Vec<u8>> = pairs
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (f, v))| {
+                    let t = at.get(i).copied().unwrap_or(0).max(0);
+                    [f.clone(), v.clone(), t.to_string().into_bytes()]
+                })
+                .collect();
+            write_string(&mut out, &listpack_build(&flat));
+        }
+        KeyDump::Hash(pairs, Enc::Listpack, _) => {
             out.push(TYPE_HASH_LISTPACK);
             let flat: Vec<Vec<u8>> = pairs
                 .iter()
@@ -351,7 +386,21 @@ pub fn serialize(dump: &KeyDump) -> Vec<u8> {
                 .collect();
             write_string(&mut out, &listpack_build(&flat));
         }
-        KeyDump::Hash(pairs, _) => {
+        // A hash table with a field TTL: each deadline relative to the
+        // soonest, plus one, so 0 is left to mean none.
+        KeyDump::Hash(pairs, _, at) if at.iter().any(|t| *t > 0) => {
+            out.push(TYPE_HASH_METADATA);
+            let min = soonest(at);
+            out.extend_from_slice(&min.to_le_bytes());
+            write_len(&mut out, pairs.len() as u64);
+            for (i, (f, v)) in pairs.iter().enumerate() {
+                let t = at.get(i).copied().unwrap_or(0);
+                write_len(&mut out, if t > 0 { (t - min + 1) as u64 } else { 0 });
+                write_string(&mut out, f);
+                write_string(&mut out, v);
+            }
+        }
+        KeyDump::Hash(pairs, _, _) => {
             out.push(TYPE_HASH);
             write_len(&mut out, pairs.len() as u64);
             for (f, v) in pairs {
@@ -774,7 +823,56 @@ fn object(r: &mut Reader<'_>) -> Option<KeyDump> {
             }
             let widest = pairs.iter().map(|(f, v)| f.len().max(v.len())).max();
             let enc = encoding::hash_shape(pairs.len(), widest.unwrap_or(0), &l);
-            KeyDump::Hash(pairs, enc)
+            KeyDump::Hash(pairs, enc, Vec::new())
+        }
+        t @ (TYPE_HASH_METADATA | TYPE_HASH_METADATA_PRE_GA) => {
+            let min = if t == TYPE_HASH_METADATA {
+                r.millis()?
+            } else {
+                1
+            };
+            let n = r.plain_len()?;
+            let (mut pairs, mut at) = (Vec::new(), Vec::new());
+            for _ in 0..n {
+                let ttl = i64::try_from(r.plain_len()?).ok()?;
+                at.push(if ttl == 0 {
+                    0
+                } else {
+                    ttl.checked_add(min - 1)?
+                });
+                pairs.push((r.string()?, r.string()?));
+            }
+            if at.iter().any(|t| *t > crate::hfe::MAX_AT_MS << 2) {
+                return None;
+            }
+            // `rdbLoadObject` builds a listpackex unless the hash is too
+            // big for one, adding each field in deadline order.
+            let widest = pairs.iter().map(|(f, v)| f.len().max(v.len())).max();
+            match encoding::hash_shape(pairs.len(), widest.unwrap_or(0), &l) {
+                Enc::Hashtable => KeyDump::Hash(pairs, Enc::Hashtable, at),
+                _ => {
+                    let (pairs, at) = encoding::lpex_order(pairs, &at);
+                    KeyDump::Hash(pairs, Enc::ListpackEx, at)
+                }
+            }
+        }
+        t @ (TYPE_HASH_LISTPACK_EX | TYPE_HASH_LISTPACK_EX_PRE_GA) => {
+            if t == TYPE_HASH_LISTPACK_EX {
+                // The soonest deadline, which loading does not use.
+                r.millis()?;
+            }
+            let items = listpack_entries(&r.string()?)?;
+            if !items.len().is_multiple_of(3) {
+                return None;
+            }
+            let (mut pairs, mut at) = (Vec::new(), Vec::new());
+            for [f, v, ttl] in items.as_chunks::<3>().0 {
+                let ttl = crate::memdb::parse_stored_int(ttl).filter(|t| *t >= 0)?;
+                pairs.push((f.clone(), v.clone()));
+                at.push(ttl);
+            }
+            let enc = encoding::hash_grown(Enc::ListpackEx, pairs.len(), &l);
+            KeyDump::Hash(pairs, enc, at)
         }
         t @ (TYPE_ZSET | TYPE_ZSET_2) => {
             let n = r.plain_len()?;
@@ -800,7 +898,7 @@ fn object(r: &mut Reader<'_>) -> Option<KeyDump> {
         TYPE_HASH_LISTPACK => {
             let pairs = pairs_of(listpack_entries(&r.string()?)?)?;
             let enc = encoding::hash_grown(Enc::Listpack, pairs.len(), &l);
-            KeyDump::Hash(pairs, enc)
+            KeyDump::Hash(pairs, enc, Vec::new())
         }
         TYPE_ZSET_LISTPACK => {
             let pairs = scored_of(listpack_entries(&r.string()?)?)?;
@@ -835,7 +933,7 @@ fn object(r: &mut Reader<'_>) -> Option<KeyDump> {
         KeyDump::String(_) => false,
         KeyDump::List(v) => v.is_empty(),
         KeyDump::Set(v, _) => v.is_empty(),
-        KeyDump::Hash(v, _) => v.is_empty(),
+        KeyDump::Hash(v, ..) => v.is_empty(),
         KeyDump::Zset(v, _) => v.is_empty(),
         KeyDump::Stream(_) => false,
     };
@@ -964,8 +1062,10 @@ mod tests {
         }
         let pairs = vec![(b"f".to_vec(), b"v".to_vec()), (b"g".to_vec(), vec![])];
         for enc in [Enc::Listpack, Enc::Hashtable] {
-            match round_trips(KeyDump::Hash(pairs.clone(), enc)) {
-                KeyDump::Hash(v, got) => assert_eq!((v, got), (pairs.clone(), Enc::Listpack)),
+            match round_trips(KeyDump::Hash(pairs.clone(), enc, Vec::new())) {
+                KeyDump::Hash(v, got, at) => {
+                    assert_eq!((v, got, at), (pairs.clone(), Enc::Listpack, Vec::new()))
+                }
                 _ => panic!("came back as another type"),
             }
         }
@@ -1036,8 +1136,62 @@ mod tests {
         let many: Vec<(Vec<u8>, Vec<u8>)> = (0..600)
             .map(|i| (format!("f{i}").into_bytes(), b"v".to_vec()))
             .collect();
-        match round_trips(KeyDump::Hash(many, Enc::Hashtable)) {
-            KeyDump::Hash(v, enc) => assert_eq!((v.len(), enc), (600, Enc::Hashtable)),
+        match round_trips(KeyDump::Hash(many, Enc::Hashtable, Vec::new())) {
+            KeyDump::Hash(v, enc, _) => assert_eq!((v.len(), enc), (600, Enc::Hashtable)),
+            _ => panic!("came back as another type"),
+        }
+    }
+
+    /// Field TTLs travel as Redis 7.4 writes them: a listpackex with each
+    /// deadline after its value, or a hash table with each deadline relative
+    /// to the soonest; a hash table small enough loads as a listpackex, its
+    /// fields in deadline order.
+    #[test]
+    fn field_deadlines_round_trip() {
+        let p = |f: &str| (f.as_bytes().to_vec(), b"v".to_vec());
+        let pairs = vec![p("a"), p("b"), p("c")];
+        let at = vec![1_700_000_000_500, 1_700_000_009_000, 0];
+        let payload = serialize(&KeyDump::Hash(pairs.clone(), Enc::ListpackEx, at.clone()));
+        assert_eq!(payload[0], TYPE_HASH_LISTPACK_EX);
+        match round_trips(KeyDump::Hash(pairs.clone(), Enc::ListpackEx, at.clone())) {
+            KeyDump::Hash(v, enc, got) => {
+                assert_eq!((v, enc, got), (pairs.clone(), Enc::ListpackEx, at.clone()))
+            }
+            _ => panic!("came back as another type"),
+        }
+        // Without a deadline left, still a listpackex.
+        match round_trips(KeyDump::Hash(pairs.clone(), Enc::ListpackEx, Vec::new())) {
+            KeyDump::Hash(_, enc, got) => {
+                assert_eq!((enc, got), (Enc::ListpackEx, vec![0, 0, 0]))
+            }
+            _ => panic!("came back as another type"),
+        }
+        let unsorted = vec![p("x"), p("y"), p("z")];
+        let ht_at = vec![0, 1_700_000_009_000, 1_700_000_000_500];
+        let payload = serialize(&KeyDump::Hash(
+            unsorted.clone(),
+            Enc::Hashtable,
+            ht_at.clone(),
+        ));
+        assert_eq!(payload[0], TYPE_HASH_METADATA);
+        match round_trips(KeyDump::Hash(unsorted, Enc::Hashtable, ht_at)) {
+            KeyDump::Hash(v, enc, got) => {
+                assert_eq!(enc, Enc::ListpackEx);
+                assert_eq!(v, vec![p("z"), p("y"), p("x")]);
+                assert_eq!(got, vec![1_700_000_000_500, 1_700_000_009_000, 0]);
+            }
+            _ => panic!("came back as another type"),
+        }
+        let many: Vec<(Vec<u8>, Vec<u8>)> = (0..600)
+            .map(|i| (format!("f{i}").into_bytes(), b"v".to_vec()))
+            .collect();
+        let many_at: Vec<i64> = (0..600)
+            .map(|i| if i % 2 == 0 { 0 } else { 2_000_000_000_000 + i })
+            .collect();
+        match round_trips(KeyDump::Hash(many.clone(), Enc::Hashtable, many_at.clone())) {
+            KeyDump::Hash(v, enc, got) => {
+                assert_eq!((v, enc, got), (many, Enc::Hashtable, many_at))
+            }
             _ => panic!("came back as another type"),
         }
     }

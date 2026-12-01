@@ -214,9 +214,11 @@ CREATE SCHEMA redis;
 -- Key-value (pattern repeats for db 0–15)
 CREATE TABLE redis.kv_0 (key BYTEA PRIMARY KEY, value BYTEA NOT NULL, expires_at TIMESTAMPTZ);
 
--- Hash and set (same pattern); `seq` is the order of insertion
+-- Hash and set (same pattern); `seq` is the order of insertion, and a hash
+-- field's `expires_at` its own TTL (HEXPIRE), NULL for none
 CREATE TABLE redis.hash_0 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL,
-                           seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
+                           seq BIGINT NOT NULL DEFAULT nextval('redis.seq'),
+                           expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
 CREATE TABLE redis.set_0 (key BYTEA NOT NULL, member BYTEA NOT NULL,
                           seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
 
@@ -253,7 +255,12 @@ transition (`src/memdb/encoding.rs`):
 
 - A hash is a listpack while it has at most `hash-max-listpack-entries` (512)
   fields and every field and value is at most `hash-max-listpack-value` (64)
-  bytes.
+  bytes. Redis 7.4's first field-TTL command on it (`HEXPIRE` and its kin,
+  whatever fields it names) makes it a listpackex, with the same thresholds.
+  A listpackex keeps the fields that have a TTL first, soonest first (of two
+  with the same deadline, the one set later first), then the rest in the
+  order they came; setting or clearing a field's TTL moves it to its place,
+  so `HPERSIST` or an `HSET` of a field with a TTL moves it last.
 - A set is an intset while every member is an integer as Redis reads one (no
   `+`, no leading zero, no `-0`, within 64 bits) and it has at most
   `set-max-intset-entries` (512) members. Otherwise it is a listpack while it
@@ -292,7 +299,11 @@ hole.
 
 **Tables.** `redis.hash_N` and `redis.set_N` have a `seq` column, set from the
 sequence `redis.seq` when a row is inserted and left alone when a field's value
-changes, and reads order by it. `redis.encoding_N` holds a row for a key only
+changes, and reads order by it. A hash field takes a new `seq` when its TTL is
+set or cleared, and hash reads order by deadline first, then `seq`, rising
+for a field without a TTL and falling for one with: a listpackex's order
+(`hfe::ORDER`); for a hash with no field TTLs that is `seq` order. A
+listpackex has encoding row 5. `redis.encoding_N` holds a row for a key only
 when its contents no longer show its encoding: a converted hash or set (3,
 hashtable), a converted sorted set (4, skiplist), or a listpack set that holds
 an integer (1, listpack), which would read as an intset once its strings were
@@ -455,6 +466,31 @@ An entry's deadline is microseconds since the epoch, 0 for none. Any access
 to a key past its deadline removes it on the way (`Db::entry`), and the
 worker's once-a-second sweep removes the rest, reporting their names when
 keyspace notifications or tracking want them.
+
+**Hash fields** (Redis 7.4's `HEXPIRE` family, `src/hfe.rs`) have deadlines
+of their own, in milliseconds. A hash keeps them in a box beside its fields:
+a dictionary from field to deadline and a lower bound on the soonest. A hash
+without one holds a null pointer there, which fits in the room `Value`
+already gives a sorted set, so a value is 104 bytes and a keyspace entry 120
+with or without the feature (a unit test pins both). Every lookup of a hash
+whose soonest deadline has passed removes its due fields first, and the key
+if that empties it, as a key past its deadline is removed, so no command
+reads an expired field. Each database also keeps the keys of the hashes that
+have field deadlines, Redis's `hexpires`; the once-a-second sweep walks only
+those, removing what is due, and drops an entry once its key is gone or has
+no deadline left. Either way the hash raises `hexpired`, and `del` when it
+went, its fields count in INFO's `expired_subkeys`, and a `WATCH` on it
+breaks. The box, the index entry and the copies of field names in them are
+allocated from the arena and count against `redis.maxmemory` like any other
+data.
+
+On the tables a field's deadline is `redis.hash_N.expires_at`, with a partial
+index over the fields that have one. A bit per database in shared memory says
+whether its tables may hold any: it is set before a deadline is written and
+worked out from the tables when the server starts. While it is set, a command
+first removes the due fields of the keys it names (one statement, through
+that index), and the sweep removes the rest; while it is clear, neither runs
+and a hash costs what it did before.
 
 ### The limit and eviction
 

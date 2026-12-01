@@ -577,12 +577,26 @@ pub fn worker_main(db_oid_datum: pgrx::pg_sys::Datum) {
                 } else {
                     (0, Vec::new())
                 };
+                // Then the hash fields past their deadline (`hfe.rs`), in a
+                // transaction of their own on the tables, so a deadlock lost
+                // in one sweep does not undo the other.
+                let fields = if let Some(slot) = crate::storage::slot(db) {
+                    crate::shm::with_db(slot, |m| m.sweep_field_ttls()).unwrap_or_default()
+                } else if sql_tables_exist && crate::hfe::sql_live(db) {
+                    crate::pg::transaction_or_abort(|| {
+                        Spi::connect_mut(|client| Some(crate::hfe::sweep(client, db)))
+                    })
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 drop(held);
                 crate::server::count_expired(count as u64);
                 crate::tracking::invalidate(&keys, 0);
                 for key in keys {
                     crate::notify::emit(notify, crate::notify::EXPIRED, "expired", &key, db);
                 }
+                crate::hfe::report(db, &fields);
             }
             crate::latency::record(
                 crate::latency::EXPIRE_CYCLE,

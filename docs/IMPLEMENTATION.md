@@ -92,6 +92,23 @@ command in it, keyspace events on, or a command that errors) overflows the
 cache for as long as it runs. One of plain table commands runs flat, with no
 subtransactions.
 
+A batch of nothing but plain `SET`s and `MSET`s is one statement per database,
+its keys sorted. That is cheaper than a statement per command, and it is what
+keeps two workers' batches from deadlocking: each locks its rows in key order,
+so of two batches that share keys one waits for the other and never the other
+way round as well. A statement per `MSET` of random keys did deadlock, and
+PostgreSQL only breaks a deadlock after `deadlock_timeout`, a second in which
+every worker waiting behind the pair stalls too. With `appendfsync everysec`,
+fifty clients' `MSET`s on four workers met two to eight deadlocks per 20,000,
+and each cost a whole second; under `always` there were fewer, because a
+transaction spends most of its life waiting for the disk with all its locks
+already taken, and that is why `MSET` measured slower under `everysec` than
+under `always`. Sorted, there are none, and `MSET` under `everysec` went from
+3,929 to 24,566 a second (A/B, six rounds each, medians; the old build ranged
+from 1,172 to 18,083 with the deadlock count). Other multi-key writes in a
+batch keep a statement each and can still deadlock; the victim is run again
+after its batch commits.
+
 ### Atomicity across workers
 
 Redis runs every command on one thread, so nothing changes under a script, an

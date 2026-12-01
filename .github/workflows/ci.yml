@@ -129,13 +129,13 @@ jobs:
           path: |
             ~/.pgrx/config.toml
             ~/.pgrx/*/pgrx-install
-          key: ${{ runner.os }}-pgrx-install-${{ env.CARGO_PGRX_VERSION }}-pg17
+          key: ${{ runner.os }}-${{ runner.arch }}-pgrx-install-${{ env.CARGO_PGRX_VERSION }}-pg17
 
       - name: Cache cargo-pgrx binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: ${{ runner.os }}-cargo-pgrx-bin-${{ env.CARGO_PGRX_VERSION }}-${{ steps.rust.outputs.rustc-hash }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-pgrx-bin-${{ env.CARGO_PGRX_VERSION }}-${{ steps.rust.outputs.rustc-hash }}
 
       - name: Install cargo-pgrx
         run: cargo pgrx --version 2>/dev/null | grep -q "${{ env.CARGO_PGRX_VERSION }}" || cargo install cargo-pgrx --version "=${{ env.CARGO_PGRX_VERSION }}" --locked
@@ -158,16 +158,19 @@ jobs:
         if: always()
         run: sccache --show-stats
 
+  # On both architectures the release ships. The arm64 legs run natively on
+  # GitHub's arm64 runners, not under emulation.
   test:
-    name: Test (pg${{ matrix.pg }})
+    name: Test (pg${{ matrix.pg }}, ${{ matrix.arch }})
     needs: [fmt, workflows]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         pg: [15, 16, 17, 18]
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -217,13 +220,13 @@ jobs:
           path: |
             ~/.pgrx/config.toml
             ~/.pgrx/*/pgrx-install
-          key: ${{ runner.os }}-pgrx-install-${{ env.CARGO_PGRX_VERSION }}-pg${{ matrix.pg }}
+          key: ${{ runner.os }}-${{ runner.arch }}-pgrx-install-${{ env.CARGO_PGRX_VERSION }}-pg${{ matrix.pg }}
 
       - name: Cache cargo-pgrx binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-pgrx
-          key: ${{ runner.os }}-cargo-pgrx-bin-${{ env.CARGO_PGRX_VERSION }}-${{ steps.rust.outputs.rustc-hash }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-pgrx-bin-${{ env.CARGO_PGRX_VERSION }}-${{ steps.rust.outputs.rustc-hash }}
 
       - name: Install cargo-pgrx
         run: cargo pgrx --version 2>/dev/null | grep -q "${{ env.CARGO_PGRX_VERSION }}" || cargo install cargo-pgrx --version "=${{ env.CARGO_PGRX_VERSION }}" --locked
@@ -253,13 +256,19 @@ jobs:
   # Both storage-mode legs need the identical image, and when they built it
   # themselves they started together — so neither could reuse the other's layer
   # cache and each paid the full cost. Build it once here; the legs below then
-  # restore the warm cache and their build is nearly all hits.
+  # restore the warm cache and their build is nearly all hits. One build per
+  # architecture: the cache keys carry runner.arch, so each leg below restores
+  # the layers built on its own kind of runner.
   image:
-    name: Build image
+    name: Build image (${{ matrix.arch }})
     needs: [fmt, workflows]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -270,8 +279,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
-          restore-keys: ${{ runner.os }}-buildx-
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
 
       - name: Build postgres image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -293,11 +302,15 @@ jobs:
   # 8-15 in logged tables by default, and the suite moves databases between
   # the two.
   e2e:
-    name: E2E
+    name: E2E (${{ matrix.arch }})
     needs: [image]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -308,8 +321,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
-          restore-keys: ${{ runner.os }}-buildx-
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
 
       # Every layer is already in the cache the `image` job wrote, so this
       # resolves rather than compiles.
@@ -358,8 +371,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
-          restore-keys: ${{ runner.os }}-buildx-
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
 
       - name: Load postgres image from cache
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -387,12 +400,20 @@ jobs:
   # *new* differences only: the ones already known are recorded in
   # docker/e2e/parity-baseline.json, so this fails when a change moves pg_redis
   # further from Redis, not because the gap exists.
+  #
+  # The arm64 leg compares against arm64 Redis, whose replies differ from
+  # x86-64 Redis in a few float digits. Those entries are in the baseline with a
+  # note, and a noted entry absent on one architecture does not fail the run.
   parity:
-    name: Redis parity
+    name: Redis parity (${{ matrix.arch }})
     needs: [image]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -403,8 +424,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
-          restore-keys: ${{ runner.os }}-buildx-
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
 
       - name: Load postgres image from cache
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -457,8 +478,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
-          restore-keys: ${{ runner.os }}-buildx-
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
 
       - name: Load postgres image from cache
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

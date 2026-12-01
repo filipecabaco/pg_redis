@@ -124,13 +124,27 @@ pub fn random_picks(n: usize, count: i64) -> std::vec::Vec<usize> {
     }
     // Partial Fisher-Yates: the first `take` slots end up a uniform sample.
     let take = (count as u64).min(n as u64) as usize;
-    let mut idx: std::vec::Vec<usize> = (0..n).collect();
-    for i in 0..take {
-        let j = i + (fast_random() % (n - i) as u64) as usize;
-        idx.swap(i, j);
+    if take.saturating_mul(4) >= n {
+        let mut idx: std::vec::Vec<usize> = (0..n).collect();
+        for i in 0..take {
+            let j = i + (fast_random() % (n - i) as u64) as usize;
+            idx.swap(i, j);
+        }
+        idx.truncate(take);
+        return idx;
     }
-    idx.truncate(take);
-    idx
+    // The same shuffle keeping only the slots a swap moved, so a draw costs
+    // O(`count`) rather than O(`n`): one `SPOP` or `SRANDMEMBER` on a set of
+    // a million members costs what it does on a set of ten, as in Redis.
+    let mut moved: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(take * 2);
+    (0..take)
+        .map(|i| {
+            let j = i + (fast_random() % (n - i) as u64) as usize;
+            let at_i = moved.get(&i).copied().unwrap_or(i);
+            moved.insert(j, at_i).unwrap_or(j)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -153,5 +167,27 @@ mod tests {
         assert_eq!(range_bounds(3, 1, 5), None);
         assert_eq!(range_bounds(0, -1, 0), None);
         assert_eq!(range_bounds(5, 10, 5), None);
+    }
+
+    #[test]
+    fn random_picks_are_distinct_in_range_and_cover_every_index() {
+        // Both shuffles: the sparse one (count well under n) and the dense.
+        for (n, count) in [(1_000_000, 7), (1000, 10), (40, 30), (5, 5), (5, 9)] {
+            let picks = random_picks(n, count);
+            assert_eq!(picks.len(), (count as usize).min(n));
+            let distinct: std::collections::HashSet<_> = picks.iter().copied().collect();
+            assert_eq!(distinct.len(), picks.len(), "n {n} count {count}");
+            assert!(picks.iter().all(|&i| i < n));
+        }
+        // Each index of 50 drawn as one of 3 picks, 30,000 times: 1,800 times
+        // each on average. A shuffle touching only the low slots, or never
+        // reaching the last one, would be far outside this band.
+        let mut seen = [0u32; 50];
+        for _ in 0..30_000 {
+            for i in random_picks(50, 3) {
+                seen[i] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&c| (1500..2100).contains(&c)), "{seen:?}");
     }
 }

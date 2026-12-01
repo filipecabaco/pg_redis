@@ -71,13 +71,44 @@ pub mod sql {
                {expired_string}\
                WHEN EXISTS (SELECT 1 FROM redis.expiry_{db} e WHERE e.key = {key} \
                               AND e.expires_at <= now()) THEN 'expired' \
-               WHEN EXISTS (SELECT 1 FROM redis.list_{db} t WHERE t.key = {key}) THEN 'list' \
-               WHEN EXISTS (SELECT 1 FROM redis.set_{db}  t WHERE t.key = {key}) THEN 'set' \
-               WHEN EXISTS (SELECT 1 FROM redis.hash_{db} t WHERE t.key = {key}) THEN 'hash' \
-               WHEN EXISTS (SELECT 1 FROM redis.zset_{db} t WHERE t.key = {key}) THEN 'zset' \
+               WHEN {list} THEN 'list' \
+               WHEN {set} THEN 'set' \
+               WHEN {hash} THEN 'hash' \
+               WHEN {zset} THEN 'zset' \
                WHEN EXISTS (SELECT 1 FROM redis.stream_{db} t WHERE t.key = {key}) THEN 'stream' \
-             END"
+             END",
+            list = has_key("list", db, key),
+            set = has_key("set", db, key),
+            hash = has_key("hash", db, key),
+            zset = has_key("zset", db, key),
         )
+    }
+
+    /// Whether collection table `redis.<table>_<db>` has a row for `key`
+    /// (an SQL expression), through its primary key. Not `EXISTS (... WHERE
+    /// t.key = key)`: when one key holds most of a table, the statistics say
+    /// any key matches almost every row, and the plan seq-scans for the first
+    /// match. Looking up another key, that read the whole table, so a type
+    /// check on a sorted set cost O(n) for a set of a million members in the
+    /// same database. Ordering by the primary key's second column, in a
+    /// scalar subquery, which keeps its `ORDER BY` where `EXISTS` drops it,
+    /// leaves the index as the only cheap plan.
+    pub fn has_key(table: &str, db: impl std::fmt::Display, key: &str) -> String {
+        let order = key_order(table);
+        format!(
+            "((SELECT 1 FROM redis.{table}_{db} t WHERE t.key = {key} \
+               ORDER BY t.{order} LIMIT 1) IS NOT NULL)"
+        )
+    }
+
+    /// The second column of a collection table's primary key: what a scan of
+    /// one key's rows orders by to stay on the index ([`has_key`]).
+    pub fn key_order(table: &str) -> &'static str {
+        match table {
+            "list" => "pos",
+            "hash" => "field",
+            _ => "member",
+        }
     }
 
     pub static MGET: LazyLock<[String; NUM_DBS]> = LazyLock::new(|| {
@@ -3621,15 +3652,19 @@ impl Command {
                                      AND (t.expires_at IS NULL OR t.expires_at > now())) THEN 'string' \
                       WHEN EXISTS (SELECT 1 FROM redis.expiry_{db} e WHERE e.key = a.key \
                                      AND e.expires_at <= now()) THEN NULL \
-                      WHEN EXISTS (SELECT 1 FROM redis.list_{db} t WHERE t.key = a.key) THEN 'list' \
-                      WHEN EXISTS (SELECT 1 FROM redis.set_{db}  t WHERE t.key = a.key) THEN 'set' \
-                      WHEN EXISTS (SELECT 1 FROM redis.hash_{db} t WHERE t.key = a.key) THEN 'hash' \
-                      WHEN EXISTS (SELECT 1 FROM redis.zset_{db} t WHERE t.key = a.key) THEN 'zset' \
+                      WHEN {list} THEN 'list' \
+                      WHEN {set} THEN 'set' \
+                      WHEN {hash} THEN 'hash' \
+                      WHEN {zset} THEN 'zset' \
                       WHEN EXISTS (SELECT 1 FROM redis.stream_{db} t WHERE t.key = a.key) THEN 'stream' \
                     END AS kind, \
                     (EXISTS (SELECT 1 FROM dead WHERE dead.key = a.key) \
                        OR EXISTS (SELECT 1 FROM s WHERE s.key = a.key)) AS reaped \
-             FROM unnest($1::bytea[]) AS a(key)"
+             FROM unnest($1::bytea[]) AS a(key)",
+            list = sql::has_key("list", db as usize, "a.key"),
+            set = sql::has_key("set", db as usize, "a.key"),
+            hash = sql::has_key("hash", db as usize, "a.key"),
+            zset = sql::has_key("zset", db as usize, "a.key"),
         );
         let args: Vec<Option<Vec<u8>>> = keys.iter().map(|k| Some(k.to_vec())).collect();
         let Ok(tbl) = client.update_kept(&sql, &[args.into()]) else {

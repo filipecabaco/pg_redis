@@ -4311,7 +4311,11 @@ mod tests {
         );
         // Anything else in the batch, an option on a SET included, and each
         // command runs on its own.
-        for other in [&["SET", "a", "1", "NX"][..], &["MSETNX", "a", "1"], &["GET", "a"]] {
+        for other in [
+            &["SET", "a", "1", "NX"][..],
+            &["MSETNX", "a", "1"],
+            &["GET", "a"],
+        ] {
             let mixed = vec![(parse(&["MSET", "a", "1"]), 8), (parse(other), 8)];
             assert_eq!(plain_sets(&mixed), None, "{other:?}");
         }

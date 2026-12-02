@@ -1,0 +1,34 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    connection_pool (3.0.3)
+    json (3.2.0)
+    logger (1.7.0)
+    rack (3.2.9)
+    redis-client (0.31.0)
+      connection_pool
+    sidekiq (8.1.8)
+      connection_pool (>= 3.0.0)
+      json (>= 2.16.0)
+      logger (>= 1.7.0)
+      rack (>= 3.2.0)
+      redis-client (>= 0.29.0)
+
+PLATFORMS
+  aarch64-linux
+  x86_64-linux
+
+DEPENDENCIES
+  redis-client (= 0.31.0)
+  sidekiq (= 8.1.8)
+
+CHECKSUMS
+  connection_pool (3.0.3) sha256=e0f8ee3ee0039396753e06e8a2dde0ef028e40f7df29e97f57da7577c489cb5e
+  json (3.2.0) sha256=4a4e222a9ee6ffb296ab3171b6b39d85fec83afc4e7b57eee17edf68c74aec87
+  logger (1.7.0) sha256=196edec7cc44b66cfb40f9755ce11b392f21f7967696af15d274dde7edff0203
+  rack (3.2.9) sha256=8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc
+  redis-client (0.31.0) sha256=6820cb2a21e6795a823141f50fd25e655de2b8dc8ff833b43509a27b0263fd75
+  sidekiq (8.1.8) sha256=27cde03db00d3b683b75225733a37f9b6537ef8067e7b377e216e553d21f9104
+
+BUNDLED WITH
+  4.0.20

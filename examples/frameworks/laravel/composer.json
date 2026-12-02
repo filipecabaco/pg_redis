@@ -1,0 +1,32 @@
+{
+    "name": "pg-redis/laravel-e2e",
+    "description": "Laravel's queues, Horizon, cache, sessions and broadcasting run unchanged against pg_redis.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "guzzlehttp/guzzle": "7.17.2",
+        "laravel/framework": "13.45.0",
+        "laravel/horizon": "5.52.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "app/"
+        }
+    },
+    "scripts": {
+        "post-autoload-dump": [
+            "Illuminate\\Foundation\\ComposerScripts::postAutoloadDump",
+            "@php artisan package:discover --ansi"
+        ]
+    },
+    "config": {
+        "platform": {
+            "php": "8.4.28"
+        },
+        "optimize-autoloader": true,
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

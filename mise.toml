@@ -130,6 +130,14 @@ run = [
   "docker compose --profile acceptance down -v",
 ]
 
+[tasks.frameworks]
+description = "Run Sidekiq, Celery, RQ, Rails, Django, Laravel, Spring and asynq against pg_redis, and record what they send"
+run = [
+  "PG_REDIS_DEFAULT_DB=0 docker compose up -d --build --wait postgres",
+  "elixir examples/frameworks/run.exs --docs",
+  "docker compose down -v",
+]
+
 [tasks.clients]
 description = "Run client-compatibility e2e tests in Docker (node-redis, ioredis)"
 run = [

@@ -66,6 +66,7 @@ nav:
       - Installation: installation.md
       - Configuration: configuration.md
       - Examples: examples.md
+      - Frameworks: frameworks.md
       - Operating in production: operations.md
       - Storage policies: STORAGE.md
   - Reference:

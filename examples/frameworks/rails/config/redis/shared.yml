@@ -1,0 +1,4 @@
+# Kredis's connection, read by Kredis.redis(config: :shared).
+production:
+  url: <%= ENV.fetch("REDIS_URL") %>
+  timeout: 1

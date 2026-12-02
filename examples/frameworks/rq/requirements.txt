@@ -1,0 +1,6 @@
+click==8.5.1
+croniter==7.0.0
+python-dateutil==4.0.0
+redis==8.2.0
+rq==3.0.1
+tzdata==2026.6

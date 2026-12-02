@@ -1,0 +1,6 @@
+# Action Cable's Redis adapter: every server process subscribes here, and a
+# broadcast from any of them reaches the clients connected to all of them.
+production:
+  adapter: redis
+  url: <%= ENV.fetch("REDIS_URL") %>
+  channel_prefix: e2e

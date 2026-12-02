@@ -226,9 +226,9 @@ pub struct ServerCtl {
     pub keyspace_hits: AtomicU64,
     pub keyspace_misses: AtomicU64,
     pub expired_keys: AtomicU64,
-    /// INFO's `expired_subkeys`: hash fields removed for passing their
+    /// INFO's `expired_fields`: hash fields removed for passing their
     /// deadline (`hfe.rs`).
-    pub expired_subkeys: AtomicU64,
+    pub expired_fields: AtomicU64,
     /// The databases whose tables may hold a hash field with a deadline, a
     /// bit each (`hfe.rs`). Set before such a field is written and worked
     /// out afresh when the server starts, never cleared while it runs; a
@@ -879,7 +879,7 @@ pub fn reset_stats() {
         &ctl.keyspace_hits,
         &ctl.keyspace_misses,
         &ctl.expired_keys,
-        &ctl.expired_subkeys,
+        &ctl.expired_fields,
         &ctl.lazyfreed_objects,
         &ctl.output_limit_disconnections,
         &ctl.evicted_keys,
@@ -1505,12 +1505,12 @@ pub fn count_expired(n: u64) {
 }
 
 /// Hash fields removed for passing their deadline, for INFO's
-/// `expired_subkeys`.
-pub fn count_expired_subkeys(n: u64) {
+/// `expired_fields`.
+pub fn count_expired_fields(n: u64) {
     if n > 0
         && let Some(ctl) = ctl()
     {
-        ctl.expired_subkeys.fetch_add(n, Ordering::Relaxed);
+        ctl.expired_fields.fetch_add(n, Ordering::Relaxed);
     }
 }
 

@@ -28,11 +28,6 @@ pub enum Enc {
     Intset = 2,
     Hashtable = 3,
     Skiplist = 4,
-    /// Redis 7.4's listpack of a hash that has had a field TTL: the first
-    /// `HEXPIRE`-family command on a listpack hash converts it, whether or
-    /// not it sets anything, and it never converts back. Its fields are kept
-    /// in deadline order, those without one last (`lpex_slot`).
-    ListpackEx = 5,
 }
 
 impl Enc {
@@ -43,7 +38,6 @@ impl Enc {
             Enc::Intset => "intset",
             Enc::Hashtable => "hashtable",
             Enc::Skiplist => "skiplist",
-            Enc::ListpackEx => "listpackex",
         }
     }
 
@@ -57,19 +51,13 @@ impl Enc {
             2 => Enc::Intset,
             3 => Enc::Hashtable,
             4 => Enc::Skiplist,
-            5 => Enc::ListpackEx,
             _ => return None,
         })
     }
 
     /// Packed: `SCAN` returns all of it in one reply, and its order is fixed.
     pub fn is_packed(self) -> bool {
-        matches!(self, Enc::Listpack | Enc::Intset | Enc::ListpackEx)
-    }
-
-    /// A listpack, with field TTLs or without: deletes in place.
-    pub fn is_listpack(self) -> bool {
-        matches!(self, Enc::Listpack | Enc::ListpackEx)
+        matches!(self, Enc::Listpack | Enc::Intset)
     }
 }
 
@@ -161,60 +149,23 @@ pub fn hash_presize(
     lens: impl IntoIterator<Item = usize>,
     l: &Limits,
 ) -> Enc {
-    if !enc.is_listpack() {
+    if enc != Enc::Listpack {
         return enc;
     }
     if pairs > l.hash_entries || lens.into_iter().any(|n| n > l.hash_value) {
         Enc::Hashtable
     } else {
-        enc
+        Enc::Listpack
     }
 }
 
 /// `hashTypeSet`'s check once the hash holds `len` fields.
 pub fn hash_grown(enc: Enc, len: usize, l: &Limits) -> Enc {
-    if enc.is_listpack() && len > l.hash_entries {
+    if enc == Enc::Listpack && len > l.hash_entries {
         Enc::Hashtable
     } else {
         enc
     }
-}
-
-/// `hashTypeSetExInit`: a field-TTL command makes a listpack hash a
-/// listpackex, before it looks at any field.
-pub fn hash_with_ttls(enc: Enc) -> Enc {
-    if enc == Enc::Listpack {
-        Enc::ListpackEx
-    } else {
-        enc
-    }
-}
-
-/// `listpackExAddInternal`: where a field whose deadline is `at` (ms, 0 for
-/// none) goes among `others`, the deadlines of the fields already in the
-/// listpackex in their order. A field without one goes last; one with goes
-/// before the first field whose deadline is at or after its own, or that
-/// has none — so of two with the same deadline, the one placed later comes
-/// first.
-pub fn lpex_slot(at: i64, others: impl IntoIterator<Item = i64>) -> Option<usize> {
-    if at == 0 {
-        return None;
-    }
-    others.into_iter().position(|t| t == 0 || t >= at)
-}
-
-/// A listpackex's fields in the order Redis's loader leaves them: each
-/// field placed by [`lpex_slot`] in turn, as `listpackExAddNew` adds them.
-/// `ttls` are in ms, 0 for none, one per item.
-pub fn lpex_order<T>(items: Vec<T>, ttls: &[i64]) -> (Vec<T>, Vec<i64>) {
-    let mut out: Vec<(T, i64)> = Vec::with_capacity(items.len());
-    for (item, &at) in items.into_iter().zip(ttls) {
-        match lpex_slot(at, out.iter().map(|(_, t)| *t)) {
-            Some(i) => out.insert(i, (item, at)),
-            None => out.push((item, at)),
-        }
-    }
-    out.into_iter().unzip()
 }
 
 /// What loading a hash from a plain RDB payload gives: `len` fields, the
@@ -658,31 +609,6 @@ mod tests {
         assert_eq!(hash_grown(Enc::Hashtable, 1, &l), Enc::Hashtable);
         assert_eq!(hash_presize(Enc::Hashtable, 1, [1], &l), Enc::Hashtable);
         assert_eq!(hash_shape(3, 65, &l), Enc::Hashtable);
-        // A listpackex converts on the same thresholds.
-        assert_eq!(hash_presize(Enc::ListpackEx, 1, [1], &l), Enc::ListpackEx);
-        assert_eq!(hash_presize(Enc::ListpackEx, 1, [65], &l), Enc::Hashtable);
-        assert_eq!(hash_grown(Enc::ListpackEx, 513, &l), Enc::Hashtable);
-        assert_eq!(hash_with_ttls(Enc::Listpack), Enc::ListpackEx);
-        assert_eq!(hash_with_ttls(Enc::Hashtable), Enc::Hashtable);
-        assert_eq!(
-            Enc::from_code(Enc::ListpackEx.code()),
-            Some(Enc::ListpackEx)
-        );
-        assert_eq!(Enc::ListpackEx.name(), "listpackex");
-    }
-
-    #[test]
-    fn a_listpackex_keeps_its_fields_in_deadline_order() {
-        // No deadline: last.
-        assert_eq!(lpex_slot(0, [5, 0]), None);
-        // Before the first at or after it, or without one.
-        assert_eq!(lpex_slot(7, [5, 9, 0]), Some(1));
-        assert_eq!(lpex_slot(5, [5, 9, 0]), Some(0));
-        assert_eq!(lpex_slot(7, [5, 0, 0]), Some(1));
-        assert_eq!(lpex_slot(7, [5, 6]), None);
-        let (items, ttls) = lpex_order(vec!["a", "b", "c", "d", "e"], &[0, 30, 10, 30, 0]);
-        assert_eq!(items, ["c", "d", "b", "a", "e"]);
-        assert_eq!(ttls, [10, 30, 30, 0, 0]);
     }
 
     #[test]

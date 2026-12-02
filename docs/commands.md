@@ -81,12 +81,13 @@ member order, for example). A hash, set or sorted set is written in the payload
 type its encoding calls for, as Redis writes it, so a listpack or intset
 restores as one with its order. `RESTORE` accepts everything a 7.2 produces,
 listpacks and compressed strings included. It deliberately refuses two kinds of
-payload, with an error: payloads stamped newer than version 11, which is what a
-7.4 produces and Redis 7.2 also refuses, and the compact encodings (ziplists,
-zipmaps) that no server since 6.x has written. A hash with field TTLs is
-written in the payload types Redis 7.4 gave them (a listpackex, or a hash
-table with each field's TTL), still stamped 11: Redis 7.4 restores it, and
-`RESTORE` here reads those types back.
+payload, with an error: payloads stamped 12 to 79, the formats of the Redis
+releases after 7.2, which Redis 7.2 and Valkey also refuse, and the compact
+encodings (ziplists, zipmaps) that no server since 6.x has written. A hash
+with field TTLs is written as Valkey 9 writes one, `RDB_TYPE_HASH_2` (each
+field, its value and its deadline), stamped 80, Valkey's first version with
+that type: Valkey 9 restores it, and `RESTORE` here reads it back, and reads
+Valkey's payloads, stamped 80 or 81, of every type it knows.
 `REPLACE`, `ABSTTL`, `IDLETIME` and `FREQ` behave as in Redis: `IDLETIME`
 sets the key's access clock under an LRU-kept policy, `FREQ` its counter under
 an LFU one, and the two exclude each other.
@@ -94,7 +95,7 @@ an LFU one, and the two exclude each other.
 ### `OBJECT ENCODING`
 
 Reports the encoding **Redis** would use (`int`, `embstr`, `raw`, `listpack`,
-`listpackex`, `quicklist`, `intset`, `hashtable` or `skiplist`). A hash, set or sorted set
+`quicklist`, `intset`, `hashtable` or `skiplist`). A hash, set or sorted set
 carries the encoding Redis would have given it, kept as Redis keeps it: it
 converts once it passes Redis's thresholds and never converts back, and the
 thresholds follow `CONFIG SET` of the `*-max-listpack-*` and
@@ -143,27 +144,33 @@ Redis. That holds for `SET` over a string and for `SUNIONSTORE` over a set.
 | `HINCRBYFLOAT key field increment` | Increment a field as a float; returns the new value |
 | `HRANDFIELD key [count [WITHVALUES]]` | One field, `count` distinct ones, or `-count` with repeats |
 | <code>HEXPIRE key seconds [NX&#124;XX&#124;GT&#124;LT] FIELDS numfields field [field ...]</code> | Give fields a TTL; one reply per field: `1` set, `0` condition not met, `2` deleted because the time has passed, `-2` no such field. `HPEXPIRE` takes milliseconds, `HEXPIREAT` and `HPEXPIREAT` a Unix time |
-| `HTTL key FIELDS numfields field [field ...]` | Each field's TTL in seconds: `-1` none, `-2` no such field. `HPTTL` in milliseconds, `HEXPIRETIME` and `HPEXPIRETIME` as a Unix time |
+| `HTTL key FIELDS numfields field [field ...]` | Each field's TTL in seconds, rounded to the nearest: `-1` none, `-2` no such field. `HPTTL` in milliseconds, `HEXPIRETIME` and `HPEXPIRETIME` as a Unix time |
 | `HPERSIST key FIELDS numfields field [field ...]` | Remove fields' TTLs: `1` removed, `-1` none, `-2` no such field |
 
-`EXPIRE` applies to the hash as a whole; `HEXPIRE` and its kin, Redis 7.4's
-per-field TTLs, to single fields. A field past its TTL is gone on both
-storage halves: no command returns or counts it, and a hash it leaves empty
-is deleted. Fields expire when a command looks the hash up and in the
-once-a-second expiry cycle, raising `hexpired` (and `del` for an emptied
-hash) and counting in INFO's `expired_subkeys`. Writing a field with `HSET`,
-`HSETNX` or `HMSET` clears its TTL; `HINCRBY` and `HINCRBYFLOAT` keep it.
-`HEXPIRE` raises `hexpire`, or `hdel` when it deleted a field, and
-`HPERSIST` raises `hpersist`. The first field-TTL command on a listpack hash
-makes it a `listpackex` (`OBJECT ENCODING`), which returns its fields with
-the ones that have a TTL first, soonest first, as Redis 7.4 does. `DUMP`
-writes such a hash in Redis 7.4's payload types, which `RESTORE` reads, and
-the TTLs move with the key through `COPY`, `RENAME`, `MOVE`, `SWAPDB`,
-snapshots and policy changes. One difference from Redis: Redis 7.4 leaves a
-field past its TTL in place until something reclaims it, so until then its
-`HLEN` counts the field, `HDEL` and `HSET` find it, and a hash all of whose
-fields have passed still exists. Here the field is gone from the moment its
-TTL passes.
+`EXPIRE` applies to the hash as a whole; `HEXPIRE` and its kin, per-field
+TTLs, to single fields. They are newer than Redis 7.2 and behave as Valkey
+9.2.1's do, on both storage halves. `XX` may stand with `GT` or `LT`, and the
+whole line is checked, in Valkey's order, before the key's type.
+
+A field past its TTL is hidden but not yet gone: no read returns it (`HGET`,
+`HGETALL`, `HSCAN`, `HRANDFIELD`, `HTTL` and the rest), and `HDEL`,
+`HPERSIST` and `HEXPIRE` do not find it, but `HLEN` still counts it and a
+hash that holds only such fields still exists. The once-a-second expiry
+cycle removes it, raising `hexpired` (an `x`, expired, event) and `del` for
+a hash it empties. A write naming it (`HSET`, `HSETNX`, `HMSET`, `HINCRBY`,
+`HINCRBYFLOAT`) takes it as a new field, in its place and with no TTL, and
+raises `hexpired` (an `h` event) before its own event. Both count in INFO's
+`expired_fields`.
+
+Writing a field with `HSET`, `HSETNX` or `HMSET` clears its TTL; `HINCRBY`
+and `HINCRBYFLOAT` keep it. `HEXPIRE` raises `hexpire`, or `hexpired` when
+a time already past deleted a field, and `HPERSIST` raises `hpersist`. A TTL
+changes neither a hash's encoding nor its order: a listpack hash stays a
+listpack and keeps its fields in the order they came. `DUMP` writes a hash
+with field TTLs as Valkey does, and the TTLs move with the key through
+`COPY`, `RENAME`, `MOVE`, `SWAPDB`, snapshots and policy changes, those past
+their TTL with them. Unlike Redis's other writes, the field-TTL commands are
+not refused past `maxmemory`, as in Valkey.
 
 ## Lists
 

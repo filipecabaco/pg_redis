@@ -27,8 +27,8 @@ use crate::store::{FieldTtl, Incr, LSet, Num, Out, SetArgs, SetDone, Store, Zadd
 /// `proto-max-bulk-len`: no string grows past this.
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
 
-/// The deadlines of a hash's fields, for a hash that has any (Redis 7.4's
-/// hash-field expiration). Boxed behind an `Option`, so a hash without one
+/// The deadlines of a hash's fields, for a hash that has any (hash-field
+/// expiration, `hfe.rs`). Boxed behind an `Option`, so a hash without one
 /// pays a null pointer, which fits in the room a sorted set already takes in
 /// [`Value`]: a hash without field TTLs costs what it did before them.
 pub struct FieldTtls<A: Allocator + Clone> {
@@ -51,7 +51,7 @@ impl<A: Allocator + Clone> FieldTtls<A> {
     }
 
     fn due(&self, now_ms: i64) -> bool {
-        self.soonest <= now_ms
+        self.soonest < now_ms
     }
 }
 
@@ -99,32 +99,18 @@ fn hash_remove<A: Allocator + Clone>(
     remove_in(h, enc, field).is_some()
 }
 
-/// Put `field` where a listpackex keeps it, given its deadline (ms, 0 for
-/// none): before the fields due at or after it, or last
-/// (`encoding::lpex_slot`). Other encodings keep their order.
-fn lpex_place<A: Allocator + Clone>(
-    h: &mut Dict<Bytes<A>, A>,
-    enc: Enc,
-    ttls: &Ttls<A>,
-    field: &[u8],
-) {
-    if enc != Enc::ListpackEx {
-        return;
-    }
-    let Some(from) = h.position(field) else {
-        return;
-    };
-    let at = ttl_of(ttls, field);
-    let others = h
-        .keys()
-        .enumerate()
-        .filter(|(i, _)| *i != from)
-        .map(|(_, f)| ttl_of(ttls, f));
-    let to = encoding::lpex_slot(at, others).unwrap_or(h.len() - 1);
-    h.move_to(from, to);
+/// Whether the hash's `field` is past its deadline: still there, but hidden
+/// from every read until it is removed (`hfe.rs`).
+fn past<A: Allocator + Clone>(ttls: &Ttls<A>, field: &[u8], now_ms: i64) -> bool {
+    ttls.is_some() && !crate::hfe::visible(ttl_of(ttls, field), now_ms)
 }
 
-/// Remove every field of the hash whose deadline is at or before `now_ms`;
+/// The milliseconds the hash reads compare deadlines with.
+fn now_ms() -> i64 {
+    now() / 1000
+}
+
+/// Remove every field of the hash whose deadline has passed at `now_ms`;
 /// how many went.
 fn reap_fields<A: Allocator + Clone>(
     h: &mut Dict<Bytes<A>, A>,
@@ -138,7 +124,7 @@ fn reap_fields<A: Allocator + Clone>(
     }
     let due: Vec<Vec<u8>> =
         t.at.iter()
-            .filter(|(_, at)| **at <= now_ms)
+            .filter(|(_, at)| !crate::hfe::visible(**at, now_ms))
             .map(|(f, _)| f.to_vec())
             .collect();
     for f in &due {
@@ -251,10 +237,6 @@ thread_local! {
     /// Set for a command run during CLIENT PAUSE: a key past its deadline
     /// reads as gone but is not deleted, as Redis pauses expiry with writes.
     static EXPIRY_PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Hashes whose fields passed their deadline and were removed on access,
-    /// since the last `take_reaped_fields`: the key, how many fields went,
-    /// and whether the hash went with them. Reported as `REAPED` is.
-    static FIELDS_REAPED: std::cell::RefCell<Vec<ReapedFields>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A hash some of whose fields expired: its key, how many fields went, and
@@ -269,11 +251,6 @@ pub fn pause_expiry(paused: bool) {
 /// The keys expired on access since the last call.
 pub fn take_reaped() -> Vec<Vec<u8>> {
     REAPED.take()
-}
-
-/// The hashes whose fields expired on access since the last call.
-pub fn take_reaped_fields() -> Vec<ReapedFields> {
-    FIELDS_REAPED.take()
 }
 
 fn too_large() -> Response {
@@ -388,7 +365,7 @@ fn set_order<A: Allocator + Clone>(d: &Dict<(), A>, enc: Enc) -> Vec<&[u8]> {
 /// Remove `key` from a collection the way its encoding does: in place for a
 /// listpack, so the rest keep their order.
 fn remove_in<V, A: Allocator + Clone>(d: &mut Dict<V, A>, enc: Enc, key: &[u8]) -> Option<V> {
-    if enc.is_listpack() {
+    if enc == Enc::Listpack {
         d.remove_ordered(key)
     } else {
         d.remove(key)
@@ -439,60 +416,44 @@ impl<A: Allocator + Clone> Db<A> {
     }
 
     /// `entry` with `LOOKUP_NOTOUCH`: expires, never touches. A hash's
-    /// fields past their deadline go on the way too, and a hash they leave
-    /// empty goes with them, so no command ever reads an expired field.
+    /// fields past their deadline stay: the reads skip them, and only the
+    /// expiry cycle or a write over them removes them (`hfe.rs`).
     fn lookup(&mut self, key: &[u8]) -> Option<&mut Entry<A>> {
-        let now = now();
-        let e = self.keys.get(key)?;
-        if e.expired(now) {
+        if self.keys.get(key)?.expired(now()) {
             if !EXPIRY_PAUSED.get() {
                 self.keys.remove(key);
                 REAPED.with_borrow_mut(|r| r.push(key.to_vec()));
             }
             return None;
         }
-        if matches!(&e.value, Value::Hash(_, _, Some(t)) if t.due(now / 1000))
-            && self.expire_fields(key, now / 1000)
-        {
-            return None;
-        }
         self.keys.get_mut(key)
     }
 
     /// Remove the fields of the hash at `key` whose deadline is at or before
-    /// `now_ms`, and the key if that empties it; whether it did. Reported
-    /// for keyspace events as `REAPED` is. Nothing goes while expiry is
-    /// paused.
-    fn expire_fields(&mut self, key: &[u8], now_ms: i64) -> bool {
-        !EXPIRY_PAUSED.get() && self.reap_hash(key, now_ms)
-    }
-
-    /// `expire_fields`, paused or not: the active cycle's, which runs only
-    /// while nothing is paused.
-    fn reap_hash(&mut self, key: &[u8], now_ms: i64) -> bool {
+    /// `now_ms`, and the key if that empties it: what went, if anything.
+    fn reap_hash(&mut self, key: &[u8], now_ms: i64) -> Option<ReapedFields> {
         let Some(Entry {
             value: Value::Hash(h, enc, ttls),
             ..
         }) = self.keys.get_mut(key)
         else {
-            return false;
+            return None;
         };
         let n = reap_fields(h, *enc, ttls, now_ms);
         if n == 0 {
-            return false;
+            return None;
         }
         let emptied = h.is_empty();
         if emptied {
             self.keys.remove(key);
         }
-        FIELDS_REAPED.with_borrow_mut(|r| r.push((key.to_vec(), n, emptied)));
-        emptied
+        Some((key.to_vec(), n, emptied))
     }
 
     /// The active half of field expiry, Redis's `hashTypeDbActiveExpire`:
     /// every hash with field deadlines has the fields that are due removed,
     /// and goes when that empties it. Only those hashes are looked at.
-    /// Returns what went, as `take_reaped_fields` does.
+    /// Returns what went.
     pub fn sweep_field_ttls(&mut self) -> Vec<ReapedFields> {
         let now_us = now();
         let now_ms = now_us / 1000;
@@ -517,9 +478,9 @@ impl<A: Allocator + Clone> Db<A> {
                 None => false,
                 Some(false) => true,
                 Some(true) => {
-                    let before = FIELDS_REAPED.with_borrow(Vec::len);
-                    let gone = self.reap_hash(&key, now_ms);
-                    out.extend(FIELDS_REAPED.with_borrow_mut(|r| r.split_off(before)));
+                    let reaped = self.reap_hash(&key, now_ms);
+                    let gone = reaped.as_ref().is_some_and(|r| r.2);
+                    out.extend(reaped);
                     !gone && self.has_field_ttls(&key)
                 }
             };
@@ -550,8 +511,7 @@ impl<A: Allocator + Clone> Db<A> {
         }
     }
 
-    /// How many hashes have field deadlines, as Redis 7.4's INFO keyspace
-    /// counts them in `subexpiry`.
+    /// How many hashes have field deadlines.
     #[cfg(test)]
     fn hashes_with_field_ttls(&self) -> usize {
         self.field_ttls
@@ -685,16 +645,6 @@ impl<A: Allocator + Clone> Db<A> {
             if e.expired(now) {
                 return;
             }
-            // A hash whose every field is past its deadline is gone too.
-            if let Value::Hash(h, _, ttls @ Some(t)) = &e.value
-                && t.due(now / 1000)
-                && h.keys().all(|f| {
-                    let at = ttl_of(ttls, f);
-                    at != 0 && at <= now / 1000
-                })
-            {
-                return;
-            }
             let one = |field: Option<&[u8]>, value: &[u8], score: Option<f64>| Element {
                 field: field.map(<[u8]>::to_vec),
                 value: value.to_vec(),
@@ -704,13 +654,10 @@ impl<A: Allocator + Clone> Db<A> {
                 _ if !elements => Vec::new(),
                 Value::Str(v) => vec![one(None, v, None)],
                 Value::List(l) => l.iter().map(|v| one(None, v, None)).collect(),
-                // A field past its deadline is skipped, as the key is.
+                // A field past its deadline is hidden, as every read hides it.
                 Value::Hash(h, _, ttls) => h
                     .iter()
-                    .filter(|(f, _)| {
-                        let at = ttl_of(ttls, f);
-                        at == 0 || at > now / 1000
-                    })
+                    .filter(|(f, _)| !past(ttls, f, now / 1000))
                     .map(|(f, v)| one(Some(f), v, None))
                     .collect(),
                 Value::Set(s, _) => s.keys().map(|m| one(None, m, None)).collect(),
@@ -759,7 +706,7 @@ impl<A: Allocator + Clone> Db<A> {
             Value::Stream(v) => KeyDump::Stream(v.to_vec()),
             Value::List(l) => KeyDump::List(l.iter().map(|v| v.to_vec()).collect()),
             Value::Set(s, enc) => KeyDump::Set(vecs(set_order(s, *enc).into_iter()), *enc),
-            // The lookup above removed every field past its deadline.
+            // Every field, those past their deadline too, as Valkey writes them.
             Value::Hash(h, enc, ttls) => KeyDump::Hash(
                 h.iter().map(|(f, v)| (f.to_vec(), v.to_vec())).collect(),
                 *enc,
@@ -1345,25 +1292,40 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     // ── hashes ──
+    //
+    // A field past its deadline is still in the hash (`hfe.rs`): every read
+    // below skips it, `HLEN` counts it, and a write naming it takes it as a
+    // new field.
 
     fn hget(&mut self, key: &[u8], field: &[u8]) -> Out<Option<Vec<u8>>> {
+        let now = now_ms();
         Ok(self
-            .hash(key)
-            .and_then(|h| h.get(field))
-            .map(|v| v.to_vec()))
+            .hash_ref(key)
+            .filter(|r| !past(r.ttls, field, now))
+            .and_then(|r| r.h.get(field).map(|v| v.to_vec())))
     }
 
     fn hmget(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Vec<Option<Vec<u8>>>> {
-        let h = self.hash(key);
+        let now = now_ms();
+        let r = self.hash_ref(key);
         Ok(fields
             .iter()
-            .map(|f| h.as_ref().and_then(|h| h.get(f)).map(|v| v.to_vec()))
+            .map(|f| {
+                r.as_ref()
+                    .filter(|r| !past(r.ttls, f, now))
+                    .and_then(|r| r.h.get(f))
+                    .map(|v| v.to_vec())
+            })
             .collect())
     }
 
     fn hgetall(&mut self, key: &[u8]) -> Out<Vec<(Vec<u8>, Vec<u8>)>> {
-        Ok(self.hash(key).map_or_else(Vec::new, |h| {
-            h.iter().map(|(f, v)| (f.to_vec(), v.to_vec())).collect()
+        let now = now_ms();
+        Ok(self.hash_ref(key).map_or_else(Vec::new, |r| {
+            r.h.iter()
+                .filter(|(f, _)| !past(r.ttls, f, now))
+                .map(|(f, v)| (f.to_vec(), v.to_vec()))
+                .collect()
         }))
     }
 
@@ -1374,79 +1336,100 @@ impl<A: Allocator + Clone> Store for Db<A> {
         cursor: u64,
         count: usize,
     ) -> Out<crate::cursor::Page<Vec<u8>>> {
+        let now = now_ms();
         let mut out = Vec::new();
         let next = match self.hash_ref(key) {
             None => 0,
             Some(r) if r.enc.is_packed() => {
-                out.extend(r.h.iter().map(|(f, v)| (f.to_vec(), v.to_vec())));
+                out.extend(
+                    r.h.iter()
+                        .filter(|(f, _)| !past(r.ttls, f, now))
+                        .map(|(f, v)| (f.to_vec(), v.to_vec())),
+                );
                 0
             }
             Some(r) => {
-                r.h.scan(cursor, count, |f, v| out.push((f.to_vec(), v.to_vec())))
+                let ttls = &*r.ttls;
+                r.h.scan(cursor, count, |f, v| {
+                    if !past(ttls, f, now) {
+                        out.push((f.to_vec(), v.to_vec()));
+                    }
+                })
             }
         };
         Ok((next, out))
     }
 
     fn hkeys(&mut self, key: &[u8]) -> Out<Vec<Vec<u8>>> {
-        Ok(self.hash(key).map_or_else(Vec::new, |h| vecs(h.keys())))
+        Ok(self.hgetall(key)?.into_iter().map(|(f, _)| f).collect())
     }
 
     fn hvals(&mut self, key: &[u8]) -> Out<Vec<Vec<u8>>> {
-        Ok(self
-            .hash(key)
-            .map_or_else(Vec::new, |h| h.values().map(|v| v.to_vec()).collect()))
+        Ok(self.hgetall(key)?.into_iter().map(|(_, v)| v).collect())
     }
 
+    /// Every field, those past their deadline too, as Valkey counts them.
     fn hlen(&mut self, key: &[u8]) -> Out<i64> {
         Ok(self.hash(key).map_or(0, |h| h.len() as i64))
     }
 
     fn hexists(&mut self, key: &[u8], field: &[u8]) -> Out<bool> {
-        Ok(self.hash(key).is_some_and(|h| h.contains(field)))
+        let now = now_ms();
+        Ok(self
+            .hash_ref(key)
+            .is_some_and(|r| r.h.contains(field) && !past(r.ttls, field, now)))
     }
 
     /// Writing a field clears its deadline (`hashTypeSet` without
-    /// `HASH_SET_KEEP_TTL`), which in a listpackex moves it last.
+    /// `HASH_SET_KEEP_EXPIRY`); one past it is written over as a new field.
     fn hset(&mut self, key: &[u8], pairs: &[(Vec<u8>, Vec<u8>)], named: usize) -> Out<i64> {
         let l = Limits::current();
         let a = self.keys.alloc();
+        let now = now_ms();
         let (r, _) = self.hash_make(key, || Enc::Listpack)?;
         let lens = pairs.iter().flat_map(|(f, v)| [f.len(), v.len()]);
         *r.enc = encoding::hash_presize(*r.enc, named, lens, &l);
-        let mut added = 0;
+        let (mut added, mut over) = (0, 0);
         for (f, v) in pairs {
-            if r.h.insert(f, bytes_in(v, a.clone())).is_none() {
+            let was_past = past(r.ttls, f, now);
+            if r.h.insert(f, bytes_in(v, a.clone())).is_none() || was_past {
                 added += 1;
-            } else if clear_ttl(r.ttls, f) {
-                lpex_place(r.h, *r.enc, r.ttls, f);
             }
+            over += usize::from(was_past);
+            clear_ttl(r.ttls, f);
         }
         *r.enc = encoding::hash_grown(*r.enc, r.h.len(), &l);
+        crate::hfe::overwrote(key, over);
         Ok(added)
     }
 
     fn hsetnx(&mut self, key: &[u8], field: &[u8], value: &[u8]) -> Out<bool> {
         let l = Limits::current();
         let a = self.keys.alloc();
+        let now = now_ms();
         let (r, _) = self.hash_make(key, || Enc::Listpack)?;
-        if r.h.contains(field) {
+        let was_past = past(r.ttls, field, now);
+        if r.h.contains(field) && !was_past {
             return Ok(false);
         }
         *r.enc = encoding::hash_presize(*r.enc, 1, [field.len(), value.len()], &l);
         r.h.insert(field, bytes_in(value, a));
+        clear_ttl(r.ttls, field);
         *r.enc = encoding::hash_grown(*r.enc, r.h.len(), &l);
+        crate::hfe::overwrote(key, usize::from(was_past));
         Ok(true)
     }
 
+    /// A field past its deadline is not there to delete.
     fn hdel(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<i64> {
+        let now = now_ms();
         let Some(r) = self.hash_ref(key) else {
             return Ok(0);
         };
         let enc = *r.enc;
         let n = fields
             .iter()
-            .filter(|f| hash_remove(r.h, enc, r.ttls, f))
+            .filter(|f| !past(r.ttls, f, now) && hash_remove(r.h, enc, r.ttls, f))
             .count();
         self.tidy(key);
         Ok(n as i64)
@@ -1459,18 +1442,16 @@ impl<A: Allocator + Clone> Store for Db<A> {
         at_ms: i64,
         cond: ExpireCond,
     ) -> Out<Option<Vec<i64>>> {
-        let now_ms = now() / 1000;
+        let now = now_ms();
         let (seed, a) = (self.seed, self.keys.alloc());
         let Some(r) = self.hash_ref(key) else {
             return Ok(None);
         };
-        // `hashTypeSetExInit`: a listpack becomes a listpackex first.
-        *r.enc = encoding::hash_with_ttls(*r.enc);
         let enc = *r.enc;
         let mut codes = Vec::with_capacity(fields.len());
         let mut set = false;
         for f in fields {
-            if !r.h.contains(f) {
+            if !r.h.contains(f) || past(r.ttls, f, now) {
                 codes.push(crate::hfe::NO_FIELD);
                 continue;
             }
@@ -1480,13 +1461,12 @@ impl<A: Allocator + Clone> Store for Db<A> {
                 continue;
             }
             // `checkAlreadyExpired`: a deadline already passed deletes.
-            if at_ms <= now_ms {
+            if at_ms <= now {
                 hash_remove(r.h, enc, r.ttls, f);
                 codes.push(crate::hfe::DELETED);
                 continue;
             }
             set_ttl(r.ttls, seed, f, at_ms, a.clone());
-            lpex_place(r.h, enc, r.ttls, f);
             codes.push(crate::hfe::SET);
             set = true;
         }
@@ -1498,6 +1478,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     fn httl(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<FieldTtl>>> {
+        let now = now_ms();
         let Some(r) = self.hash_ref(key) else {
             return Ok(None);
         };
@@ -1507,6 +1488,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
                 .map(|f| match (r.h.contains(f), ttl_of(r.ttls, f)) {
                     (false, _) => FieldTtl::Missing,
                     (true, 0) => FieldTtl::Persistent,
+                    (true, at) if !crate::hfe::visible(at, now) => FieldTtl::Missing,
                     (true, at) => FieldTtl::At(at),
                 })
                 .collect(),
@@ -1514,15 +1496,15 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     fn hpersist(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<i64>>> {
+        let now = now_ms();
         let Some(r) = self.hash_ref(key) else {
             return Ok(None);
         };
         let mut codes = Vec::with_capacity(fields.len());
         for f in fields {
-            codes.push(if !r.h.contains(f) {
+            codes.push(if !r.h.contains(f) || past(r.ttls, f, now) {
                 crate::hfe::NO_FIELD
             } else if clear_ttl(r.ttls, f) {
-                lpex_place(r.h, *r.enc, r.ttls, f);
                 crate::hfe::PERSISTED
             } else {
                 crate::hfe::NO_TTL
@@ -1531,13 +1513,21 @@ impl<A: Allocator + Clone> Store for Db<A> {
         Ok(Some(codes))
     }
 
-    /// `HASH_SET_KEEP_TTL`: the field keeps its deadline, and its place.
+    /// `HASH_SET_KEEP_EXPIRY`: the field keeps its deadline. One past it
+    /// counts from 0, as a new field, and loses it.
     fn hincrby(&mut self, key: &[u8], field: &[u8], delta: i64) -> Out<Num<i64>> {
         let l = Limits::current();
         let a = self.keys.alloc();
-        let (HashRef { h, enc, .. }, _) = self.hash_make(key, || Enc::Listpack)?;
+        let now = now_ms();
+        let (HashRef { h, enc, ttls }, _) = self.hash_make(key, || Enc::Listpack)?;
+        let was_past = past(ttls, field, now);
         let (v, _) = h.get_or_insert_with(field, || bytes_in(b"0", a));
-        let Some(current) = parse_stored_int(v) else {
+        let current = if was_past {
+            Some(0)
+        } else {
+            parse_stored_int(v)
+        };
+        let Some(current) = current else {
             return Ok(Num::NotNumber);
         };
         let Some(n) = current.checked_add(delta) else {
@@ -1546,17 +1536,24 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let text = n.to_string();
         v.clear();
         v.extend_from_slice(text.as_bytes());
+        if was_past {
+            clear_ttl(ttls, field);
+        }
         // `hashTypeSet`: the field and the value it now holds are measured.
         *enc = encoding::hash_presize(*enc, 0, [field.len(), text.len()], &l);
         *enc = encoding::hash_grown(*enc, h.len(), &l);
+        crate::hfe::overwrote(key, usize::from(was_past));
         Ok(Num::Value(n))
     }
 
     fn hincrbyfloat(&mut self, key: &[u8], field: &[u8], delta: LongDouble) -> Out<Num<String>> {
         let l = Limits::current();
         let a = self.keys.alloc();
-        let (HashRef { h, enc, .. }, _) = self.hash_make(key, || Enc::Listpack)?;
-        let text = match increment(h.get(field).map(|v| &v[..]), delta) {
+        let now = now_ms();
+        let (HashRef { h, enc, ttls }, _) = self.hash_make(key, || Enc::Listpack)?;
+        let was_past = past(ttls, field, now);
+        let current = if was_past { None } else { h.get(field) };
+        let text = match increment(current.map(|v| &v[..]), delta) {
             Num::Value(text) => text,
             refused => {
                 self.tidy(key);
@@ -1564,8 +1561,12 @@ impl<A: Allocator + Clone> Store for Db<A> {
             }
         };
         h.insert(field, bytes_in(text.as_bytes(), a));
+        if was_past {
+            clear_ttl(ttls, field);
+        }
         *enc = encoding::hash_presize(*enc, 0, [field.len(), text.len()], &l);
         *enc = encoding::hash_grown(*enc, h.len(), &l);
+        crate::hfe::overwrote(key, usize::from(was_past));
         Ok(Num::Value(text))
     }
 
@@ -2633,48 +2634,42 @@ mod tests {
         let mut d = db();
         assert_eq!(ints(run(&mut d, "HEXPIRE h 10 FIELDS 2 a b")), [-2, -2]);
         assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 a")), [-2]);
-        run(&mut d, "HSET h a 1 b 2 c 3");
-        assert_eq!(encoding(&mut d, "h"), "listpack");
+        run(&mut d, "HSET h c 1 a 2 b 3");
         assert_eq!(ints(run(&mut d, "HTTL h FIELDS 2 a x")), [-1, -2]);
         assert_eq!(ints(run(&mut d, "HPERSIST h FIELDS 1 a")), [-1]);
-        // The first field-TTL command makes a listpack a listpackex, whatever
-        // it finds.
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 100 FIELDS 1 nope")), [-2]);
-        assert_eq!(encoding(&mut d, "h"), "listpackex");
-        // A field with a deadline goes first, by deadline.
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 100 FIELDS 2 c x")), [1, -2]);
+        // A deadline leaves the listpack a listpack, in its order.
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 100 FIELDS 2 b x")), [1, -2]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 50 FIELDS 1 c")), [1]);
+        assert_eq!(encoding(&mut d, "h"), "listpack");
         assert_eq!(bulks(run(&mut d, "HKEYS h")), ["c", "a", "b"]);
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 50 FIELDS 1 b")), [1]);
-        assert_eq!(bulks(run(&mut d, "HKEYS h")), ["b", "c", "a"]);
-        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 3 b c a")), [50, 100, -1]);
-        let pttl = ints(run(&mut d, "HPTTL h FIELDS 1 c"))[0];
+        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 3 c b a")), [50, 100, -1]);
+        let pttl = ints(run(&mut d, "HPTTL h FIELDS 1 b"))[0];
         assert!((99_000..=100_000).contains(&pttl), "{pttl}");
-        let at = ints(run(&mut d, "HPEXPIRETIME h FIELDS 1 c"))[0];
+        let at = ints(run(&mut d, "HPEXPIRETIME h FIELDS 1 b"))[0];
         let now = crate::server::now_ms();
         assert!((now + 99_000..=now + 100_000).contains(&at));
+        // Seconds are rounded to the nearest.
         assert_eq!(
-            ints(run(&mut d, "HEXPIRETIME h FIELDS 1 c"))[0],
-            (at + 999) / 1000
+            ints(run(&mut d, "HEXPIRETIME h FIELDS 1 b"))[0],
+            (at + 500) / 1000
         );
         // NX, XX, GT, LT; no deadline counts as an infinite one.
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 10 NX FIELDS 2 c a")), [0, 1]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 10 NX FIELDS 2 b a")), [0, 1]);
         assert_eq!(ints(run(&mut d, "HPERSIST h FIELDS 1 a")), [1]);
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 10 XX FIELDS 2 c a")), [1, 0]);
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 20 GT FIELDS 2 c a")), [1, 0]);
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 30 lt FIELDS 2 c a")), [0, 1]);
-        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 2 c a")), [20, 30]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 10 XX FIELDS 2 b a")), [1, 0]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 20 GT FIELDS 2 b a")), [1, 0]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 30 lt FIELDS 2 b a")), [0, 1]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 25 XX LT FIELDS 2 b a")), [0, 1]);
+        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 2 b a")), [20, 25]);
         // Named twice, a field is taken twice.
-        assert_eq!(ints(run(&mut d, "HEXPIRE h 40 NX FIELDS 2 b b")), [0, 0]);
-        assert_eq!(ints(run(&mut d, "HPERSIST h FIELDS 2 b b")), [1, -1]);
-        // HPERSIST and a write both clear a deadline, and the field goes last.
+        assert_eq!(ints(run(&mut d, "HPERSIST h FIELDS 2 c c")), [1, -1]);
+        // A write clears a deadline; an increment keeps it; neither moves
+        // the field.
+        assert_eq!(int(run(&mut d, "HSET h b 9")), 0);
+        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 b")), [-1]);
+        assert_eq!(int(run(&mut d, "HINCRBY h a 1")), 3);
+        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 a")), [25]);
         assert_eq!(bulks(run(&mut d, "HKEYS h")), ["c", "a", "b"]);
-        assert_eq!(int(run(&mut d, "HSET h c 9")), 0);
-        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 c")), [-1]);
-        assert_eq!(bulks(run(&mut d, "HKEYS h")), ["a", "b", "c"]);
-        // An increment keeps it, and the field its place.
-        assert_eq!(int(run(&mut d, "HINCRBY h a 1")), 2);
-        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 a")), [30]);
-        assert_eq!(bulks(run(&mut d, "HKEYS h")), ["a", "b", "c"]);
         // A deadline already past deletes the field; the last one the hash.
         assert_eq!(ints(run(&mut d, "HPEXPIREAT h 1 FIELDS 2 a a")), [2, -2]);
         assert_eq!(int(run(&mut d, "HLEN h")), 2);
@@ -2683,88 +2678,71 @@ mod tests {
     }
 
     #[test]
-    fn field_ttl_arguments_are_checked_as_redis_checks_them() {
+    fn a_line_at_fault_is_refused_whatever_the_key_holds() {
         let mut d = db();
-        run(&mut d, "HSET h a 1");
+        run(&mut d, "SET s v");
         let err = |d: &mut Db<Global>, line: &str| match run(d, line) {
             Response::Error(e) => e,
             other => panic!("{line}: {other:?}"),
         };
         assert_eq!(
-            err(&mut d, "HEXPIRE h 10 FIELDS 2 a"),
-            "ERR The `numfields` parameter must match the number of arguments"
+            err(&mut d, "HEXPIRE s 10 FIELDS 2 a"),
+            "ERR numfields should be greater than 0 and match the provided number of fields"
         );
         assert_eq!(
-            err(&mut d, "HEXPIRE h 10 NX XX FIELDS 1 a"),
-            "ERR Mandatory argument FIELDS is missing or not at the right position"
+            err(&mut d, "HEXPIRE s -1 FIELDS 1 a"),
+            "ERR invalid expire time in 'hexpire' command"
         );
-        assert_eq!(
-            err(&mut d, "HEXPIRE h 10 FIELDS 0 a"),
-            "ERR Parameter `numFields` should be greater than 0"
-        );
-        assert_eq!(
-            err(&mut d, "HTTL h FIELDS 0 a"),
-            "ERR Number of fields must be a positive integer"
-        );
-        assert_eq!(
-            err(&mut d, "HEXPIRE h -1 FIELDS 1 a"),
-            "ERR invalid expire time, must be >= 0"
-        );
-        assert_eq!(
-            err(&mut d, "HPEXPIREAT h 99999999999999999 FIELDS 1 a"),
-            "ERR invalid expire time in 'hpexpireat' command"
-        );
-        assert_eq!(
-            err(&mut d, "HEXPIRE h x FIELDS 1 a"),
-            "ERR value is not an integer or out of range"
-        );
-        // Checked whether or not the key is there.
-        assert_eq!(
-            err(&mut d, "HPERSIST nokey FIELDS 2 a"),
-            "ERR The `numfields` parameter must match the number of arguments"
-        );
+        assert_eq!(err(&mut d, "HTTL s FIELD 1 a"), "ERR syntax error");
+    }
+
+    /// A hash with a field past its deadline, set in the past by a payload.
+    fn with_past_fields(d: &mut Db<Global>, key: &str, fields: &[(&str, i64)], enc: Enc) {
+        let pairs = fields
+            .iter()
+            .map(|(f, _)| (f.as_bytes().to_vec(), b"v".to_vec()))
+            .collect();
+        let at = fields.iter().map(|(_, t)| *t).collect();
+        d.restore(key.as_bytes(), &KeyDump::Hash(pairs, enc, at), 0);
     }
 
     #[test]
-    fn a_field_past_its_deadline_is_gone_and_reported() {
+    fn a_field_past_its_deadline_is_hidden_until_it_is_reaped() {
         let mut d = db();
         let past = crate::server::now_ms() - 1_000;
         let later = crate::server::now_ms() + 100_000;
-        let p = |f: &str| (f.as_bytes().to_vec(), b"v".to_vec());
-        let hash = KeyDump::Hash(
-            vec![p("a"), p("b"), p("c")],
-            Enc::ListpackEx,
-            vec![past, later, 0],
+        with_past_fields(
+            &mut d,
+            "h",
+            &[("a", past), ("b", later), ("c", 0)],
+            Enc::Listpack,
         );
-        d.restore(b"h", &hash, 0);
-        take_reaped_fields();
         assert!(matches!(run(&mut d, "HGET h a"), Response::Null));
-        assert_eq!(take_reaped_fields(), [(b"h".to_vec(), 1, false)]);
-        assert_eq!(int(run(&mut d, "HLEN h")), 2);
+        assert_eq!(int(run(&mut d, "HEXISTS h a")), 0);
         assert_eq!(bulks(run(&mut d, "HKEYS h")), ["b", "c"]);
-        // A hash its fields leave empty goes with them.
-        d.restore(
-            b"g",
-            &KeyDump::Hash(vec![p("x")], Enc::Hashtable, vec![past]),
-            0,
-        );
-        assert_eq!(int(run(&mut d, "EXISTS g")), 0);
-        assert_eq!(take_reaped_fields(), [(b"g".to_vec(), 1, true)]);
-        // The active cycle finds the ones nobody reads.
-        d.restore(
-            b"k",
-            &KeyDump::Hash(vec![p("x"), p("y")], Enc::Hashtable, vec![past, 0]),
-            0,
-        );
-        d.restore(
-            b"e",
-            &KeyDump::Hash(vec![p("x")], Enc::ListpackEx, vec![past]),
-            0,
-        );
+        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 a")), [-2]);
+        assert_eq!(ints(run(&mut d, "HPERSIST h FIELDS 1 a")), [-2]);
+        assert_eq!(ints(run(&mut d, "HEXPIRE h 10 FIELDS 1 a")), [-2]);
+        assert_eq!(int(run(&mut d, "HDEL h a")), 0);
+        // Still there: HLEN counts it.
+        assert_eq!(int(run(&mut d, "HLEN h")), 3);
+        // A write takes it as a new field, in its place.
+        crate::hfe::take_overwritten();
+        assert_eq!(int(run(&mut d, "HSET h a 9")), 1);
+        assert_eq!(crate::hfe::take_overwritten(), [b"h".to_vec()]);
+        assert_eq!(bulks(run(&mut d, "HKEYS h")), ["a", "b", "c"]);
+        assert_eq!(ints(run(&mut d, "HTTL h FIELDS 1 a")), [-1]);
+        // A hash whose every field is past its deadline still exists.
+        with_past_fields(&mut d, "g", &[("x", past)], Enc::Hashtable);
+        assert_eq!(int(run(&mut d, "EXISTS g")), 1);
+        assert_eq!(int(run(&mut d, "HLEN g")), 1);
+        assert!(bulks(run(&mut d, "HKEYS g")).is_empty());
+        // The active cycle reaps them.
+        with_past_fields(&mut d, "k", &[("x", past), ("y", 0)], Enc::Hashtable);
         let mut swept = d.sweep_field_ttls();
         swept.sort();
-        assert_eq!(swept, [(b"e".to_vec(), 1, true), (b"k".to_vec(), 1, false)]);
-        assert!(d.keys.get(b"e").is_none());
+        assert_eq!(swept, [(b"g".to_vec(), 1, true), (b"k".to_vec(), 1, false)]);
+        assert!(d.keys.get(b"g").is_none());
         assert_eq!(int(run(&mut d, "HLEN k")), 1);
         // `k` has no deadline left; `h` still has one.
         assert_eq!(d.hashes_with_field_ttls(), 1);
@@ -2780,19 +2758,19 @@ mod tests {
         let (dump, _) = d.dump(b"h").unwrap();
         match &dump {
             KeyDump::Hash(pairs, enc, at) => {
-                assert_eq!(pairs[0].0, b"b");
-                assert_eq!(*enc, Enc::ListpackEx);
-                assert!(at[0] > 0 && at[1] == 0);
+                assert_eq!(pairs[0].0, b"a");
+                assert_eq!(*enc, Enc::Listpack);
+                assert!(at[0] == 0 && at[1] > 0);
             }
             _ => panic!("not a hash"),
         }
         d.restore(b"copy", &dump, 0);
         assert_eq!(ints(run(&mut d, "HTTL copy FIELDS 2 a b")), [-1, 100]);
-        assert_eq!(encoding(&mut d, "copy"), "listpackex");
+        assert_eq!(encoding(&mut d, "copy"), "listpack");
         assert!(matches!(run(&mut d, "RENAME h r"), Response::Ok));
         assert_eq!(ints(run(&mut d, "HTTL r FIELDS 2 a b")), [-1, 100]);
         assert_eq!(d.hashes_with_field_ttls(), 2);
-        // A hash table keeps them too, and its order.
+        // A hash table keeps them too.
         for i in 0..600 {
             run(&mut d, &format!("HSET big f{i} v"));
         }

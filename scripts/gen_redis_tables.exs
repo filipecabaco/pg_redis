@@ -214,12 +214,17 @@ defmodule Gen do
     "KeySpec { notes: #{s(k["notes"] || "")}, flags: #{strs(k["flags"] || [])}, begin: #{begin}, find: #{find} }"
   end
 
+  # Valkey's files also type an argument `field` or `member`, which its
+  # generator, and so COMMAND DOCS, report as `string`.
+  defp arg_type(t) when t in ["field", "member"], do: "string"
+  defp arg_type(t), do: t
+
   defp args([]), do: "&[]"
 
   defp args(list) do
     "&[" <>
       Enum.map_join(list, ", ", fn a ->
-        "Arg { name: #{s(a["name"])}, kind: #{s(a["type"])}, token: #{s(a["token"] || "")}, " <>
+        "Arg { name: #{s(a["name"])}, kind: #{s(arg_type(a["type"]))}, token: #{s(a["token"] || "")}, " <>
           "display: #{s(a["display"] || "")}, key_spec_index: #{Map.get(a, "key_spec_index", -1)}, " <>
           "optional: #{a["optional"] == true}, multiple: #{a["multiple"] == true}, " <>
           "multiple_token: #{a["multiple_token"] == true}, since: #{s(a["since"] || "")}, " <>

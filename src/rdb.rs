@@ -14,15 +14,18 @@
 //! sorted sets of older servers, and the stream formats of 5.0 and 7.0. A
 //! payload restores in the encoding Redis's `rdbLoadObject` would give it.
 //!
-//! A hash with field TTLs (Redis 7.4's `HEXPIRE`) has no 7.2 form: it is
-//! written in the types 7.4 gave it, a listpackex or a hash table with its
-//! deadlines, and read back from them.
+//! A hash with field TTLs has no 7.2 form. It is written as Valkey writes
+//! one, `RDB_TYPE_HASH_2`: each field, its value and its deadline (-1 for
+//! none), those past their deadline included.
 //!
 //! The version footer is 11 — what Redis 7.2.5, the version this server
-//! reports, writes, also on those 7.4 types, which 7.4 restores — and
-//! anything newer is refused, exactly as 7.2.5 refuses it. So a payload from a 7.4 server fails here with the same error it would
-//! get replaying into 7.2, and one of ours restores into a real 7.2
-//! unmodified. Formats 7.2 accepts only for pre-7 compatibility — ziplists,
+//! reports, writes — and 80 on a hash with field TTLs, the first Valkey
+//! version whose format has that type. Read are 11 and older, and Valkey's
+//! 80 and 81. The range between, 12 to 79, is the formats of the Redis
+//! releases after 7.2, which neither 7.2 nor Valkey reads, and is refused
+//! with the error 7.2.5 gives it. So a payload of ours without field TTLs
+//! restores into a real 7.2 unmodified, and one with them into Valkey 9.
+//! Formats 7.2 accepts only for pre-7 compatibility — ziplists,
 //! zipmaps, v1 quicklists — are refused as a bad format rather than
 //! half-supported; the error is honest and the encodings have not been
 //! written by any server since 6.x.
@@ -31,9 +34,19 @@
 use crate::commands::KeyDump;
 use crate::memdb::encoding::{self, Enc, Limits};
 
-/// What Redis 7.2.5 stamps on every payload it emits, and the newest this
-/// module admits.
+/// What Redis 7.2.5 stamps on every payload it emits.
 const RDB_VERSION: u16 = 11;
+/// What a payload of a hash with field TTLs is stamped: the first Valkey RDB
+/// version with `RDB_TYPE_HASH_2` (Valkey 9.0).
+const RDB_VERSION_HASH_2: u16 = 80;
+/// The newest version admitted, Valkey 9.2's.
+const RDB_VERSION_VALKEY_MAX: u16 = 81;
+
+/// Whether `RESTORE` reads a payload stamped `version`: Redis 7.2's and
+/// older, and Valkey 9's.
+fn version_known(version: u16) -> bool {
+    version <= RDB_VERSION || (RDB_VERSION_HASH_2..=RDB_VERSION_VALKEY_MAX).contains(&version)
+}
 
 // The object-type bytes this module speaks, by their names in rdb.h.
 const TYPE_STRING: u8 = 0;
@@ -53,14 +66,9 @@ const TYPE_LIST_QUICKLIST_2: u8 = 18;
 const TYPE_STREAM_LISTPACKS_2: u8 = 19;
 const TYPE_SET_LISTPACK: u8 = 20;
 const TYPE_STREAM_LISTPACKS_3: u8 = 21;
-/// Redis 7.4's hashes with field TTLs: a hash table's, each field behind its
-/// deadline, and a listpackex, triplets of field, value and deadline. The
-/// GA forms lead with the soonest deadline; 7.4's release candidates wrote
-/// the `_PRE_GA` forms, without it and with absolute deadlines.
-const TYPE_HASH_METADATA_PRE_GA: u8 = 22;
-const TYPE_HASH_LISTPACK_EX_PRE_GA: u8 = 23;
-const TYPE_HASH_METADATA: u8 = 24;
-const TYPE_HASH_LISTPACK_EX: u8 = 25;
+/// Valkey's hash with field TTLs: a length, then field, value and deadline
+/// in ms (eight little-endian bytes, -1 for none) for each field.
+const TYPE_HASH_2: u8 = 22;
 
 const QUICKLIST_NODE_PLAIN: u64 = 1;
 const QUICKLIST_NODE_PACKED: u64 = 2;
@@ -320,12 +328,6 @@ fn intset_build(items: &[Vec<u8>]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The soonest field deadline, ms, 0 for none: what a hash with field TTLs
-/// writes ahead of its fields (`hashTypeGetMinExpire`).
-fn soonest(at: &[i64]) -> i64 {
-    at.iter().copied().filter(|t| *t > 0).min().unwrap_or(0)
-}
-
 /// One key's value as a `RESTORE`-ready payload: object, version, CRC.
 pub fn serialize(dump: &KeyDump) -> Vec<u8> {
     let mut out = Vec::new();
@@ -361,22 +363,15 @@ pub fn serialize(dump: &KeyDump) -> Vec<u8> {
                 }
             }
         },
-        // A listpackex keeps its fields in deadline order, each with its
-        // deadline after its value (0 for none), behind the soonest.
-        KeyDump::Hash(pairs, enc, at)
-            if enc.is_listpack() && (*enc == Enc::ListpackEx || !at.is_empty()) =>
-        {
-            out.push(TYPE_HASH_LISTPACK_EX);
-            out.extend_from_slice(&soonest(at).to_le_bytes());
-            let flat: Vec<Vec<u8>> = pairs
-                .iter()
-                .enumerate()
-                .flat_map(|(i, (f, v))| {
-                    let t = at.get(i).copied().unwrap_or(0).max(0);
-                    [f.clone(), v.clone(), t.to_string().into_bytes()]
-                })
-                .collect();
-            write_string(&mut out, &listpack_build(&flat));
+        KeyDump::Hash(pairs, _, at) if at.iter().any(|t| *t > 0) => {
+            out.push(TYPE_HASH_2);
+            write_len(&mut out, pairs.len() as u64);
+            for (i, (f, v)) in pairs.iter().enumerate() {
+                write_string(&mut out, f);
+                write_string(&mut out, v);
+                let t = at.get(i).copied().filter(|t| *t > 0).unwrap_or(-1);
+                out.extend_from_slice(&t.to_le_bytes());
+            }
         }
         KeyDump::Hash(pairs, Enc::Listpack, _) => {
             out.push(TYPE_HASH_LISTPACK);
@@ -385,20 +380,6 @@ pub fn serialize(dump: &KeyDump) -> Vec<u8> {
                 .flat_map(|(f, v)| [f.clone(), v.clone()])
                 .collect();
             write_string(&mut out, &listpack_build(&flat));
-        }
-        // A hash table with a field TTL: each deadline relative to the
-        // soonest, plus one, so 0 is left to mean none.
-        KeyDump::Hash(pairs, _, at) if at.iter().any(|t| *t > 0) => {
-            out.push(TYPE_HASH_METADATA);
-            let min = soonest(at);
-            out.extend_from_slice(&min.to_le_bytes());
-            write_len(&mut out, pairs.len() as u64);
-            for (i, (f, v)) in pairs.iter().enumerate() {
-                let t = at.get(i).copied().unwrap_or(0);
-                write_len(&mut out, if t > 0 { (t - min + 1) as u64 } else { 0 });
-                write_string(&mut out, f);
-                write_string(&mut out, v);
-            }
         }
         KeyDump::Hash(pairs, _, _) => {
             out.push(TYPE_HASH);
@@ -431,7 +412,12 @@ pub fn serialize(dump: &KeyDump) -> Vec<u8> {
             }
         }
     }
-    out.extend_from_slice(&RDB_VERSION.to_le_bytes());
+    let version = if out[0] == TYPE_HASH_2 {
+        RDB_VERSION_HASH_2
+    } else {
+        RDB_VERSION
+    };
+    out.extend_from_slice(&version.to_le_bytes());
     let crc = crc64(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
@@ -825,53 +811,24 @@ fn object(r: &mut Reader<'_>) -> Option<KeyDump> {
             let enc = encoding::hash_shape(pairs.len(), widest.unwrap_or(0), &l);
             KeyDump::Hash(pairs, enc, Vec::new())
         }
-        t @ (TYPE_HASH_METADATA | TYPE_HASH_METADATA_PRE_GA) => {
-            let min = if t == TYPE_HASH_METADATA {
-                r.millis()?
-            } else {
-                1
-            };
+        // Each deadline as it was written: one already past stays, for the
+        // expiry cycle, as Valkey's `RESTORE` keeps it.
+        TYPE_HASH_2 => {
             let n = r.plain_len()?;
             let (mut pairs, mut at) = (Vec::new(), Vec::new());
             for _ in 0..n {
-                let ttl = i64::try_from(r.plain_len()?).ok()?;
-                at.push(if ttl == 0 {
-                    0
-                } else {
-                    ttl.checked_add(min - 1)?
-                });
                 pairs.push((r.string()?, r.string()?));
-            }
-            if at.iter().any(|t| *t > crate::hfe::MAX_AT_MS << 2) {
-                return None;
-            }
-            // `rdbLoadObject` builds a listpackex unless the hash is too
-            // big for one, adding each field in deadline order.
-            let widest = pairs.iter().map(|(f, v)| f.len().max(v.len())).max();
-            match encoding::hash_shape(pairs.len(), widest.unwrap_or(0), &l) {
-                Enc::Hashtable => KeyDump::Hash(pairs, Enc::Hashtable, at),
-                _ => {
-                    let (pairs, at) = encoding::lpex_order(pairs, &at);
-                    KeyDump::Hash(pairs, Enc::ListpackEx, at)
+                match r.millis()? {
+                    -1 => at.push(0),
+                    t if t >= 0 => at.push(t.max(1)),
+                    _ => return None,
                 }
             }
-        }
-        t @ (TYPE_HASH_LISTPACK_EX | TYPE_HASH_LISTPACK_EX_PRE_GA) => {
-            if t == TYPE_HASH_LISTPACK_EX {
-                // The soonest deadline, which loading does not use.
-                r.millis()?;
+            let widest = pairs.iter().map(|(f, v)| f.len().max(v.len())).max();
+            let enc = encoding::hash_shape(pairs.len(), widest.unwrap_or(0), &l);
+            if at.iter().all(|t| *t == 0) {
+                at.clear();
             }
-            let items = listpack_entries(&r.string()?)?;
-            if !items.len().is_multiple_of(3) {
-                return None;
-            }
-            let (mut pairs, mut at) = (Vec::new(), Vec::new());
-            for [f, v, ttl] in items.as_chunks::<3>().0 {
-                let ttl = crate::memdb::parse_stored_int(ttl).filter(|t| *t >= 0)?;
-                pairs.push((f.clone(), v.clone()));
-                at.push(ttl);
-            }
-            let enc = encoding::hash_grown(Enc::ListpackEx, pairs.len(), &l);
             KeyDump::Hash(pairs, enc, at)
         }
         t @ (TYPE_ZSET | TYPE_ZSET_2) => {
@@ -940,7 +897,8 @@ fn object(r: &mut Reader<'_>) -> Option<KeyDump> {
     (!empty).then_some(dump)
 }
 
-/// The reverse of `serialize`, over anything a Redis up to 7.2 emits.
+/// The reverse of `serialize`, over anything a Redis up to 7.2 emits, and
+/// Valkey 9's hash with field TTLs.
 pub fn deserialize(payload: &[u8]) -> Result<KeyDump, RestoreError> {
     if payload.len() < 11 {
         return Err(RestoreError::Envelope);
@@ -948,7 +906,7 @@ pub fn deserialize(payload: &[u8]) -> Result<KeyDump, RestoreError> {
     let body_end = payload.len() - 10;
     let version = u16::from_le_bytes(payload[body_end..body_end + 2].try_into().unwrap());
     let crc = u64::from_le_bytes(payload[body_end + 2..].try_into().unwrap());
-    if version > RDB_VERSION || crc != crc64(&payload[..body_end + 2]) {
+    if !version_known(version) || crc != crc64(&payload[..body_end + 2]) {
         return Err(RestoreError::Envelope);
     }
     let mut r = Reader {
@@ -1142,46 +1100,32 @@ mod tests {
         }
     }
 
-    /// Field TTLs travel as Redis 7.4 writes them: a listpackex with each
-    /// deadline after its value, or a hash table with each deadline relative
-    /// to the soonest; a hash table small enough loads as a listpackex, its
-    /// fields in deadline order.
+    /// Field TTLs travel as Valkey writes them, `RDB_TYPE_HASH_2` stamped
+    /// 80: each field, its value, its deadline or -1; and come back in the
+    /// encoding their number and length give them.
     #[test]
-    fn field_deadlines_round_trip() {
+    fn field_deadlines_round_trip_as_valkey_writes_them() {
         let p = |f: &str| (f.as_bytes().to_vec(), b"v".to_vec());
         let pairs = vec![p("a"), p("b"), p("c")];
-        let at = vec![1_700_000_000_500, 1_700_000_009_000, 0];
-        let payload = serialize(&KeyDump::Hash(pairs.clone(), Enc::ListpackEx, at.clone()));
-        assert_eq!(payload[0], TYPE_HASH_LISTPACK_EX);
-        match round_trips(KeyDump::Hash(pairs.clone(), Enc::ListpackEx, at.clone())) {
+        let at = vec![1_700_000_000_500, 0, 1];
+        let payload = serialize(&KeyDump::Hash(pairs.clone(), Enc::Listpack, at.clone()));
+        assert_eq!(payload[0], TYPE_HASH_2);
+        assert_eq!(&payload[payload.len() - 10..payload.len() - 8], &[80, 0]);
+        // a, "v", deadline; b, "v", -1; c, "v", 1.
+        assert_eq!(&payload[1..2], &[3]);
+        assert_eq!(&payload[2..6], &[1, b'a', 1, b'v']);
+        assert_eq!(&payload[6..14], &1_700_000_000_500i64.to_le_bytes());
+        assert_eq!(&payload[18..26], &(-1i64).to_le_bytes());
+        match round_trips(KeyDump::Hash(pairs.clone(), Enc::Listpack, at.clone())) {
             KeyDump::Hash(v, enc, got) => {
-                assert_eq!((v, enc, got), (pairs.clone(), Enc::ListpackEx, at.clone()))
+                assert_eq!((v, enc, got), (pairs.clone(), Enc::Listpack, at.clone()))
             }
             _ => panic!("came back as another type"),
         }
-        // Without a deadline left, still a listpackex.
-        match round_trips(KeyDump::Hash(pairs.clone(), Enc::ListpackEx, Vec::new())) {
-            KeyDump::Hash(_, enc, got) => {
-                assert_eq!((enc, got), (Enc::ListpackEx, vec![0, 0, 0]))
-            }
-            _ => panic!("came back as another type"),
-        }
-        let unsorted = vec![p("x"), p("y"), p("z")];
-        let ht_at = vec![0, 1_700_000_009_000, 1_700_000_000_500];
-        let payload = serialize(&KeyDump::Hash(
-            unsorted.clone(),
-            Enc::Hashtable,
-            ht_at.clone(),
-        ));
-        assert_eq!(payload[0], TYPE_HASH_METADATA);
-        match round_trips(KeyDump::Hash(unsorted, Enc::Hashtable, ht_at)) {
-            KeyDump::Hash(v, enc, got) => {
-                assert_eq!(enc, Enc::ListpackEx);
-                assert_eq!(v, vec![p("z"), p("y"), p("x")]);
-                assert_eq!(got, vec![1_700_000_000_500, 1_700_000_009_000, 0]);
-            }
-            _ => panic!("came back as another type"),
-        }
+        // Without a deadline, the plain listpack, stamped 11.
+        let plain = serialize(&KeyDump::Hash(pairs.clone(), Enc::Listpack, vec![0, 0, 0]));
+        assert_eq!(plain[0], TYPE_HASH_LISTPACK);
+        assert_eq!(&plain[plain.len() - 10..plain.len() - 8], &[11, 0]);
         let many: Vec<(Vec<u8>, Vec<u8>)> = (0..600)
             .map(|i| (format!("f{i}").into_bytes(), b"v".to_vec()))
             .collect();
@@ -1196,6 +1140,28 @@ mod tests {
         }
     }
 
+    /// Valkey's versions are read, Redis's after 7.2 are not.
+    #[test]
+    fn valkey_versions_are_read_and_the_redis_range_between_is_refused() {
+        let body = |version: u16| {
+            let mut out = serialize(&KeyDump::String(b"v".to_vec()));
+            out.truncate(out.len() - 10);
+            out.extend_from_slice(&version.to_le_bytes());
+            let crc = crc64(&out);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+        for v in [9, 10, 11, 80, 81] {
+            assert!(deserialize(&body(v)).is_ok(), "{v}");
+        }
+        for v in [12, 13, 79, 82] {
+            assert!(
+                matches!(deserialize(&body(v)), Err(RestoreError::Envelope)),
+                "{v}"
+            );
+        }
+    }
+
     #[test]
     fn a_flipped_bit_fails_the_checksum_and_a_newer_version_is_refused() {
         let mut payload = serialize(&KeyDump::String(b"x".to_vec()));
@@ -1203,7 +1169,7 @@ mod tests {
         assert!(matches!(deserialize(&payload), Err(RestoreError::Envelope)));
 
         // Version 12 with its checksum recomputed: the envelope is sound and
-        // still refused, exactly as 7.2.5 refuses payloads from 7.4.
+        // still refused, exactly as 7.2.5 refuses the formats after it.
         let mut payload = serialize(&KeyDump::String(b"x".to_vec()));
         let body_end = payload.len() - 10;
         payload[body_end] = 12;

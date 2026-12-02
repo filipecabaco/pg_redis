@@ -195,33 +195,6 @@ impl<V, A: Allocator + Clone> Dict<V, A> {
         (s.key, s.value)
     }
 
-    /// Move the entry at position `from` to position `to`, the entries
-    /// between shifting one place to make room, as a listpackex re-inserts a
-    /// field whose deadline changed. O(n), for the small collections that
-    /// are listpacks, which are scanned in one call and take no cursor.
-    pub fn move_to(&mut self, from: usize, to: usize) {
-        if from == to || from >= self.slots.len() || to >= self.slots.len() {
-            return;
-        }
-        if from < to {
-            self.slots[from..=to].rotate_left(1);
-        } else {
-            self.slots[to..=from].rotate_right(1);
-        }
-        for p in self.index.iter_mut() {
-            let q = *p as usize;
-            *p = if q == from {
-                to as u32
-            } else if from < to && q > from && q <= to {
-                *p - 1
-            } else if from > to && q >= to && q < from {
-                *p + 1
-            } else {
-                *p
-            };
-        }
-    }
-
     /// Put the entries in the order `key` sorts them, as an intset is when
     /// it becomes a listpack. Entries can move up, so a `SCAN` cursor taken
     /// before can miss some; the collections this reorders are scanned in
@@ -336,31 +309,6 @@ mod tests {
             assert_eq!(d.get(format!("k{i}").as_bytes()).copied(), want, "k{i}");
         }
         assert_eq!(d.len(), 1000 - 334);
-    }
-
-    #[test]
-    fn an_entry_moves_and_the_rest_keep_their_order() {
-        let mut d = dict();
-        for (i, k) in ["a", "b", "c", "d", "e"].iter().enumerate() {
-            d.insert(k.as_bytes(), i as u32);
-        }
-        let order = |d: &Dict<u32, Global>| {
-            d.keys()
-                .map(|k| String::from_utf8(k.to_vec()).unwrap())
-                .collect::<Vec<_>>()
-                .concat()
-        };
-        d.move_to(1, 3);
-        assert_eq!(order(&d), "acdbe");
-        d.move_to(4, 0);
-        assert_eq!(order(&d), "eacdb");
-        d.move_to(2, 2);
-        assert_eq!(order(&d), "eacdb");
-        for (k, v) in [("a", 0), ("b", 1), ("c", 2), ("d", 3), ("e", 4)] {
-            assert_eq!(d.get(k.as_bytes()), Some(&v), "{k}");
-            let p = d.position(k.as_bytes()).unwrap();
-            assert_eq!(d.at(p).unwrap().0, k.as_bytes());
-        }
     }
 
     #[test]

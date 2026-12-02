@@ -155,11 +155,10 @@ Redis, even before the sweep deletes its rows. The same goes for a hash field pa
 -- Strings in database 8
 SELECT key, value, expires_at FROM redis.strings WHERE db = 8;
 
--- A hash's fields, in the order HGETALL returns them (fields with a TTL of
--- their own, from HEXPIRE, come first, soonest first)
+-- A hash's fields, in the order HGETALL returns them, each with the TTL of
+-- its own HEXPIRE gave it
 SELECT field, value, field_expires_at FROM redis.hashes WHERE db = 8 AND key = 'user:1'
- ORDER BY field_expires_at IS NULL, field_expires_at,
-          CASE WHEN field_expires_at IS NULL THEN seq ELSE -seq END;
+ ORDER BY seq;
 
 -- A list, LRANGE 0 -1
 SELECT value FROM redis.lists WHERE db = 8 AND key = 'jobs' ORDER BY position;

@@ -72,14 +72,12 @@ CREATE         TABLE IF NOT EXISTS redis.hash_13 (key BYTEA NOT NULL, field BYTE
 CREATE         TABLE IF NOT EXISTS redis.hash_14 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
 CREATE         TABLE IF NOT EXISTS redis.hash_15 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
 
--- A hash field's own deadline (Redis 7.4's HEXPIRE family), NULL for none,
--- which is nearly every field. The ALTERs bring tables created before the
--- column existed up to date when this script is run over them; on a fresh
--- install they do nothing. The partial indexes hold only the fields that
--- have a deadline, for the expiry cycle that removes the due ones. A field
--- whose deadline is set or cleared takes a new `seq`, so a hash reads back
--- in the order Redis's listpackex keeps: fields with a deadline first, by
--- deadline, then the rest.
+-- A hash field's own deadline (the HEXPIRE family), NULL for none, which is
+-- nearly every field. The ALTERs bring tables created before the column
+-- existed up to date when this script is run over them; on a fresh install
+-- they do nothing. The partial indexes hold only the fields that have a
+-- deadline, for the expiry cycle that removes the due ones. A deadline
+-- leaves a field's `seq`, and so its place, as it was.
 ALTER TABLE redis.hash_0  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE redis.hash_1  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE redis.hash_2  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;

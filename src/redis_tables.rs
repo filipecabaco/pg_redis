@@ -10370,7 +10370,7 @@ pub static COMMANDS: &[CommandSpec] = &[
                     },
                     Arg {
                         name: "field",
-                        kind: "field",
+                        kind: "string",
                         token: "",
                         display: "",
                         key_spec_index: -1,
@@ -10912,7 +10912,7 @@ pub static COMMANDS: &[CommandSpec] = &[
                     },
                     Arg {
                         name: "field",
-                        kind: "field",
+                        kind: "string",
                         token: "",
                         display: "",
                         key_spec_index: -1,
@@ -11397,7 +11397,7 @@ pub static COMMANDS: &[CommandSpec] = &[
                     },
                     Arg {
                         name: "field",
-                        kind: "field",
+                        kind: "string",
                         token: "",
                         display: "",
                         key_spec_index: -1,
@@ -11482,7 +11482,7 @@ pub static COMMANDS: &[CommandSpec] = &[
                     },
                     Arg {
                         name: "field",
-                        kind: "field",
+                        kind: "string",
                         token: "",
                         display: "",
                         key_spec_index: -1,
@@ -11947,7 +11947,7 @@ pub static COMMANDS: &[CommandSpec] = &[
                     },
                     Arg {
                         name: "field",
-                        kind: "field",
+                        kind: "string",
                         token: "",
                         display: "",
                         key_spec_index: -1,

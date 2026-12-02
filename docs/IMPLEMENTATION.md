@@ -1281,20 +1281,30 @@ running; only the assert-enabled build has to be compiled.
 
 ## 10. Continuous integration
 
-`.github/workflows/ci.yml` is seven jobs. Two are trivial and gate the rest, so
+`.github/workflows/ci.yml` is nine jobs. Two are trivial and gate the rest, so
 a formatting mistake fails in seconds, before the full matrix runs:
 
 ```
 Workflows ─┐
 Format    ─┴─> Clippy
-               Test (pg15, pg16, pg17)
-               Build image ──> E2E (auto), E2E (memory)
-                           └─> Benchmarks (pull requests only)
+               Test (pg15–pg18 × amd64, arm64)
+               Build image (amd64, arm64) ──> E2E (amd64, arm64)
+                                          ├─> Redis parity (amd64, arm64)
+                                          ├─> Showcases
+                                          └─> Benchmarks (pull requests only)
 ```
+
+The release ships for amd64 and arm64, so the unit tests, the end-to-end suite
+and the parity diff run on both, the arm64 legs natively on GitHub's
+`ubuntu-24.04-arm` runners. Showcases and benchmarks run on amd64 only: the
+first exercises client libraries rather than the server's architecture, and the
+second compares a pull request against main on one runner.
 
 `Build image` exists because the end-to-end legs and the benchmark need the same
 container. When they each built it they started together, so none could reuse
-another's layer cache; now it is built once and the rest restore it warm.
+another's layer cache; now it is built once per architecture and the rest
+restore it warm. Every cache key carries `runner.arch`, so a leg never restores
+layers or a PostgreSQL build from the other architecture.
 
 CI reads the pgrx version from `Cargo.toml` and keeps no copy of its own,
 because the auto-update workflow's token is not allowed to rewrite a workflow
@@ -1345,11 +1355,12 @@ difference. Against arm64 Redis it finds two per half: the last digits of a
 `GEOSEARCHSTORE … STOREDIST` distance, and `INCRBYFLOAT`, because arm64 Redis
 has a 128-bit `long double`.
 
-The gate fails only on a *new* difference. The baseline keeps the two GEO
-entries, noted as arm64-only, so they do not trip it. The `INCRBYFLOAT` case
-is not in it, so a local run on an arm64 machine reports it as new; check a
-float change against x86-64 Redis instead, in CI or with
-`scripts/gen_longdouble_cases.exs`.
+The gate fails only on a *new* difference. The baseline keeps all four
+entries, the GEO and `INCRBYFLOAT` ones on each half, noted as arm64-only, so
+they do not trip it, and CI runs the diff on both architectures. A float change
+still wants checking against x86-64 Redis specifically, since that is the
+build pg_redis matches: the amd64 leg does it, or
+`scripts/gen_longdouble_cases.exs` locally.
 
 #### The plan
 

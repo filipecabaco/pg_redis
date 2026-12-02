@@ -83,7 +83,9 @@ Reference used here: Redis 7.0.15, 240 top-level commands.
 ## Where parity actually stands
 
 **No differences over 2,464 replies** against x86-64 Redis 7.2 (100 cases, run
-on both storage halves), the build CI compares with. `INCRBYFLOAT` used to
+on both storage halves), the build pg_redis matches. CI runs the diff on
+amd64 and arm64 runners, each against Redis built for its own architecture.
+`INCRBYFLOAT` used to
 differ there, because it was `f64` here where Redis uses an 80-bit
 `long double`; it now computes in the 80-bit format too. Against arm64 Redis
 two cases differ on both storage halves: `INCRBYFLOAT`, whose `long double`

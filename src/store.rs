@@ -2074,7 +2074,11 @@ impl Store for SqlStore<'_, '_> {
                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at) \
              SELECT 1"
         );
-        let pairs = crate::commands::dedup_last(pairs, |(k, _)| k.as_slice());
+        let mut pairs = crate::commands::dedup_last(pairs, |(k, _)| k.as_slice());
+        // Rows are written, and locked, in the order given. In key order, two
+        // transactions writing overlapping keys wait for each other at most
+        // one way round, so they cannot deadlock.
+        pairs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let keys: Vec<Option<Vec<u8>>> = pairs.iter().map(|(k, _)| Some(k.clone())).collect();
         let vals: Vec<Option<Vec<u8>>> = pairs.iter().map(|(_, v)| Some(v.clone())).collect();
         self.client

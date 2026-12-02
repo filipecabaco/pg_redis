@@ -699,28 +699,37 @@ type Queue = Vec<Result<(Command, Vec<Vec<u8>>), String>>;
 /// Key-value pairs to write, grouped by database.
 type PairsByDb = Vec<(u8, Vec<(Vec<u8>, Vec<u8>)>)>;
 
-/// A batch whose every command is a plain `SET`: one statement per database
-/// writes them all, the last value of a key named twice winning, as running
-/// them in order would leave it.
+/// A batch whose every command is a plain `SET` or an `MSET`: one statement
+/// per database writes them all, the last value of a key named twice
+/// winning, as running them in order would leave it.
+///
+/// One statement is also what keeps concurrent batches from deadlocking.
+/// Each statement locks its rows in key order (`Store::mset` sorts them), so
+/// two workers' batches wait for each other at most one way round. Run as one
+/// statement per command they could not: an `MSET` of random keys on one
+/// worker and another on a second would each lock some rows and wait for
+/// the other's, and PostgreSQL only breaks that after `deadlock_timeout`, a
+/// second in which every worker queued behind them waits too.
 fn plain_sets(cmds: &[(Command, u8)]) -> Option<PairsByDb> {
     let mut by_db: PairsByDb = Vec::new();
     for (cmd, db) in cmds {
-        let Command::Set {
-            key,
-            value,
-            ex_ms: None,
-            nx: false,
-            xx: false,
-            get: false,
-            keepttl: false,
-            ..
-        } = cmd
-        else {
-            return None;
+        let pairs = match cmd {
+            Command::Set {
+                key,
+                value,
+                ex_ms: None,
+                nx: false,
+                xx: false,
+                get: false,
+                keepttl: false,
+                ..
+            } => vec![(key.clone(), value.clone())],
+            Command::MSet { pairs } => pairs.clone(),
+            _ => return None,
         };
         match by_db.iter_mut().find(|(d, _)| d == db) {
-            Some((_, pairs)) => pairs.push((key.clone(), value.clone())),
-            None => by_db.push((*db, vec![(key.clone(), value.clone())])),
+            Some((_, held)) => held.extend(pairs),
+            None => by_db.push((*db, pairs)),
         }
     }
     Some(by_db)
@@ -733,8 +742,10 @@ fn plain_sets(cmds: &[(Command, u8)]) -> Option<PairsByDb> {
 /// it again the careful way, each command in its own subtransaction, which
 /// answers the failing command and keeps the others' writes.
 ///
-/// A batch of nothing but plain `SET`s is written with one statement per
-/// database (`Store::mset`): what a burst of clients setting keys turns into.
+/// A batch of nothing but plain `SET`s and `MSET`s is written with one
+/// statement per database (`Store::mset`, see `plain_sets`): what a burst of
+/// clients setting keys turns into. Past `maxmemory` it is not: the careful
+/// way refuses each command as it would on its own.
 fn run_flat<F>(
     cmds: &[(Command, u8)],
     origins: &[u64],
@@ -747,6 +758,9 @@ where
     crate::pg::transaction_or_abort(|| {
         Spi::connect_mut(|client| {
             if let Some(by_db) = plain_sets(cmds) {
+                if !crate::evict::make_room() {
+                    return None;
+                }
                 for (db, pairs) in &by_db {
                     let mut store = crate::store::SqlStore {
                         client: &mut *client,
@@ -755,6 +769,10 @@ where
                     if store.mset(pairs).is_err() {
                         return None;
                     }
+                }
+                // Counted as each command would count itself.
+                for (cmd, _) in cmds {
+                    crate::dirty::add(crate::dirty::of(cmd, &Response::Ok));
                 }
                 return Some(cmds.iter().map(|_| (Response::Ok, Vec::new())).collect());
             }
@@ -4307,6 +4325,39 @@ mod tests {
             let mut c = Conn::open(1);
             c.reply_to(cmd);
             assert!(c.dispatched_nothing(), "{cmd:?} must be answered locally");
+        }
+    }
+
+    #[test]
+    fn sets_and_msets_merge_into_one_write_per_database() {
+        let parse = |line: &[&str]| {
+            let parts: Vec<Vec<u8>> = line.iter().map(|a| a.as_bytes().to_vec()).collect();
+            Command::parse(&parts).unwrap()
+        };
+        let pair = |k: &str, v: &str| (k.as_bytes().to_vec(), v.as_bytes().to_vec());
+        let cmds = vec![
+            (parse(&["MSET", "b", "1", "a", "2"]), 8),
+            (parse(&["SET", "a", "3"]), 8),
+            (parse(&["MSET", "c", "4"]), 9),
+        ];
+        // In the order the commands ran: `Store::mset` keeps the last value
+        // of a key named twice.
+        assert_eq!(
+            plain_sets(&cmds),
+            Some(vec![
+                (8, vec![pair("b", "1"), pair("a", "2"), pair("a", "3")]),
+                (9, vec![pair("c", "4")]),
+            ])
+        );
+        // Anything else in the batch, an option on a SET included, and each
+        // command runs on its own.
+        for other in [
+            &["SET", "a", "1", "NX"][..],
+            &["MSETNX", "a", "1"],
+            &["GET", "a"],
+        ] {
+            let mixed = vec![(parse(&["MSET", "a", "1"]), 8), (parse(other), 8)];
+            assert_eq!(plain_sets(&mixed), None, "{other:?}");
         }
     }
 

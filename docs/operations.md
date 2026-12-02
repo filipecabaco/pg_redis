@@ -127,6 +127,13 @@ A `logged` database stores its data in WAL-logged tables, and every command runs
   writes the WAL out within three times `wal_writer_delay` (600 ms by default), so a crash can
   lose the writes acknowledged in that window, as Redis's `appendfsync everysec` can lose a
   second. It never leaves a write half done, and replicas and backups stay consistent.
+- Workers' transactions lock the rows they write until they commit, so clients writing the same
+  keys through different workers wait for each other. A transaction of `SET`s and `MSET`s alone
+  is one statement that writes its keys in order, so two of them can wait for each other but
+  never deadlock. Other multi-key writes, `HSET` with several fields or a mix of commands on the
+  same keys, can: PostgreSQL breaks the deadlock after `deadlock_timeout` (1 s by default) and
+  pg_redis runs the losing command again, so the client sees a slow reply, not an error, but the
+  workers queued behind it wait that long too.
 
 Commands on `memory` and `memory+snapshot` databases are served from shared memory and write no
 table rows. The snapshot of a `memory+snapshot` database is the exception.

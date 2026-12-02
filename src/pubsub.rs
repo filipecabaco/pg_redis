@@ -632,6 +632,21 @@ pub fn unsubscribe(slots: &Slots, idx: usize, channels: &[Vec<u8>]) -> (u32, u32
     change(slots, idx, channels, List::Channels, false)
 }
 
+/// Drop names without freeing the slot when none are left: a publish counts
+/// the connection out at once, while its message watcher, asleep on the slot,
+/// is stopped afterwards and the owner frees the slot itself.
+pub fn unsubscribe_keeping_slot(slots: &Slots, idx: usize, items: &[Vec<u8>], patterns: bool) {
+    let which = if patterns {
+        List::Patterns
+    } else {
+        List::Channels
+    };
+    let l = lock(slots);
+    for item in items {
+        l.inner.remove(idx, item, which);
+    }
+}
+
 pub fn psubscribe(slots: &Slots, idx: usize, patterns: &[Vec<u8>]) -> (u32, u32) {
     change(slots, idx, patterns, List::Patterns, true)
 }

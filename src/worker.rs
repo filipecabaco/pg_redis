@@ -3179,12 +3179,11 @@ fn subscribe_loop(
         } else {
             &[][..]
         };
-        // The watcher sleeps on the slot: stop it before anything that can
-        // free the slot. It is started again if the connection stays.
-        if matches!(
-            cmd_name.as_str(),
-            "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" | "RESET" | "QUIT"
-        ) {
+        // The watcher sleeps on the slot: stop it before anything that frees
+        // the slot. The unsubscribes below keep the slot, so the watcher can
+        // outlive them: a publish counts the connection out as soon as the
+        // names go, as in Redis, rather than after the thread is joined.
+        if matches!(cmd_name.as_str(), "RESET" | "QUIT") {
             watch = None;
         }
 
@@ -3212,7 +3211,7 @@ fn subscribe_loop(
                     proto,
                     &stored,
                     SubKind::Shard,
-                    crate::pubsub::unsubscribe,
+                    unsub_keeping_slot,
                     &mut slot_freed,
                 ) {
                     break 'outer;
@@ -3228,7 +3227,7 @@ fn subscribe_loop(
                     proto,
                     args,
                     SubKind::Channel,
-                    crate::pubsub::unsubscribe,
+                    unsub_keeping_slot,
                     &mut slot_freed,
                 ) {
                     break 'outer;
@@ -3244,7 +3243,7 @@ fn subscribe_loop(
                     proto,
                     args,
                     SubKind::Pattern,
-                    crate::pubsub::punsubscribe,
+                    punsub_keeping_slot,
                     &mut slot_freed,
                 ) {
                     break 'outer;
@@ -3371,6 +3370,27 @@ fn confirm_subscriptions(
         write_integer(writer, sub_count(slots, slot_idx, kind) as i64).ok();
     }
     writer.flush().ok();
+}
+
+/// `UNSUBSCRIBE` in the subscribe loop: the slot stays, freed by the loop
+/// once its message watcher is stopped.
+fn unsub_keeping_slot(
+    slots: &'static crate::pubsub::Slots,
+    idx: usize,
+    names: &[Vec<u8>],
+) -> (u32, u32) {
+    crate::pubsub::unsubscribe_keeping_slot(slots, idx, names, false);
+    (0, 0)
+}
+
+/// `PUNSUBSCRIBE` in the subscribe loop, keeping the slot likewise.
+fn punsub_keeping_slot(
+    slots: &'static crate::pubsub::Slots,
+    idx: usize,
+    names: &[Vec<u8>],
+) -> (u32, u32) {
+    crate::pubsub::unsubscribe_keeping_slot(slots, idx, names, true);
+    (0, 0)
 }
 
 /// Returns `true` when the caller should exit subscribe mode — when the

@@ -40,14 +40,13 @@ redis-py 8 gives connections a 5 s socket timeout by default, and channels_redis
 `BZPOPMIN` for 5 s, so its reads time out as the reply arrives, against Redis 7.2 as well. The
 channel layers are configured with `socket_timeout: 10` in their host entry.
 
-## Known failure
+## What this app found in pg_redis
 
-`RedisPubSubChannelLayer`: "and the client on server b" fails on pg_redis (both databases) and
-passes on Redis 7.2. The consumer on server b subscribes to the group with a second `SUBSCRIBE`
-on a connection already in subscribed mode, without waiting for the reply (redis-py does not), and
-the view publishes a few milliseconds later. pg_redis takes 50 to 110 ms to process a `SUBSCRIBE`
-sent on an already subscribed connection (Redis: under 1 ms), so that `PUBLISH` reaches 0
-subscribers and the message is lost.
+`RedisPubSubChannelLayer` subscribes server b to a group with a second `SUBSCRIBE` on a
+connection already subscribed (RESP3, through redis-py 8), without waiting for the reply, and
+the view publishes a few milliseconds later. pg_redis used to read a command on a subscribed
+connection only between sleeps on its messages, so that `PUBLISH` reached nobody. Fixed in #37:
+a subscribed connection now reads a command as soon as it arrives.
 
 ## Not exercised
 

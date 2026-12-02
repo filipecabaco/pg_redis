@@ -38,16 +38,14 @@ package). Redis is both the broker (kombu's `redis` transport) and the result ba
 `HLEN`, `HKEYS`, `HGET`, `KEYS` and `TTL` in the recorded commands come partly from the app's own
 checks (reading `unacked`, the chord keys and result TTLs), not from Celery.
 
-## Known failure
+## What this app found in pg_redis
 
-A run fails now and then on pg_redis (either database) with `TimeoutError` from
-`AsyncResult.get()`, and never on Redis 7.2. Celery's result consumer keeps one pub/sub connection
-and sends a `SUBSCRIBE celery-task-meta-<id>` on it for each task it sends, without waiting for
-the reply; the worker stores the result and `PUBLISH`es it. pg_redis takes 50 to 110 ms to process
-a `SUBSCRIBE` sent on an already subscribed connection (Redis: under 1 ms), so a task that
-finishes sooner publishes to nobody: the result is stored, but `get()` never hears of it. In a
-loop of 40 `add.delay().get(timeout=3)`, 9 timed out on pg_redis with all 9 results stored, and
-none on Redis 7.2.
+Celery's result consumer sends a `SUBSCRIBE celery-task-meta-<id>` on its pub/sub connection
+(RESP3, through redis-py 8) before queuing each task, without waiting for the reply. pg_redis
+used to read a command on a subscribed connection only between sleeps on its messages, so the
+subscription could land after a fast task had already published its result, and `get()` timed
+out with the result stored. Fixed in #37: a subscribed connection now reads a command as soon as
+it arrives.
 
 ## Not exercised
 

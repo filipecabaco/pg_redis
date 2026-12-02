@@ -106,7 +106,6 @@ pub struct ClientSlot {
     pub flags: AtomicU32,
     /// Set by `CLIENT KILL` on any worker; the owner closes when it sees it.
     pub kill: AtomicU32,
-    pub resp: AtomicU32,
     pub sub: AtomicU32,
     pub psub: AtomicU32,
     pub multi: AtomicI32,
@@ -468,7 +467,7 @@ impl ClientHandle {
             s.last_ms.store(now, Ordering::Relaxed);
             s.flags.store(0, Ordering::Relaxed);
             s.kill.store(0, Ordering::Relaxed);
-            s.resp.store(2, Ordering::Relaxed);
+            s.proto.store(2, Ordering::Relaxed);
             s.sub.store(0, Ordering::Relaxed);
             s.psub.store(0, Ordering::Relaxed);
             s.multi.store(-1, Ordering::Relaxed);
@@ -784,7 +783,7 @@ pub fn clients() -> Vec<ClientInfo> {
                 psub: s.psub.load(Ordering::Relaxed),
                 multi: s.multi.load(Ordering::Relaxed),
                 cmd: text(cmd),
-                resp: s.resp.load(Ordering::Relaxed),
+                resp: s.proto.load(Ordering::Relaxed),
                 lib_name: text(lib_name),
                 lib_ver: text(lib_ver),
                 qbuf: s.qbuf.load(Ordering::Relaxed),

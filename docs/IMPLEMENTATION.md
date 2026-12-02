@@ -842,6 +842,91 @@ execute them inline and skip both hops. The blocker is that PostgreSQL LWLocks
 require a valid `MyProc`, which non-backend threads do not have. Closing that
 needs its own design, and lock sharding only becomes interesting afterwards.
 
+### Where a memory command's time goes
+
+Profiled with `perf record` inside the server container (Alpine, so musl's
+allocator), on the workers alone, while `redis-benchmark` ran 50 clients on
+database 0 with 64-byte values, server on three pinned CPUs and the load on two
+others. Shares are of the workers' CPU time.
+
+| | `SET`, no pipelining | `GET`, `-P 16` |
+|---|---:|---:|
+| Kernel: TCP send and receive over loopback, netfilter included | ~25% | ~20% |
+| Kernel and musl: waking the dispatcher and the connection thread (futex), scheduling | ~20% | ~20% |
+| musl's `malloc` and `free`, and the one lock they share | ~11% | ~21% |
+| Reading the clock (`clock_gettime`, vDSO) | ~4% | ~4% |
+| pg_redis itself: parsing, dispatch, the dictionary, replies | ~16% | ~16% |
+
+Before the changes below, two more were near the top. Every command read
+`timeout`, `slowlog-log-slower-than`, `latency-monitor-threshold` and the
+`min-replicas-*` settings, and each read lowercased the name, searched Redis's
+whole parameter table and the `CONFIG SET` values, and copied the
+configuration snapshot: about 6% of the workers' CPU. Every write counted
+itself in a shard picked by `getpid()`, which musl makes a system call. The
+settings are now kept per thread until a `CONFIG SET` or a reload changes
+their generation, and the shard is picked once per thread. A command's line
+is no longer copied for client tracking unless the client tracks, and a
+command is no longer looked up as `command|subcommand` unless it has
+subcommands. A memory command reads the clock once and holds that time while
+it runs, Redis's `commandTimeSnapshot`, rather than once per key for expiry
+and again for the access time, and only an `EXEC`'s steps are timed.
+
+Measured against main, alternating fresh containers, six rounds each
+(medians, then the range):
+
+| | main | after | |
+|---|---:|---:|---:|
+| `PING` (calibration) | 244,505 (236–248k) | 243,614 (236–248k) | |
+| `SET` | 216,451 (213–220k) | 228,050 (218–232k) | +5% |
+| `GET` | 210,638 (204–217k) | 229,358 (222–232k) | +9% |
+| `INCR` | 219,793 (218–223k) | 233,102 (227–236k) | +6% |
+| `SET -P 16` | 266,880 (253–274k) | 341,072 (335–362k) | +28% |
+| `GET -P 16` | 254,893 (236–265k) | 326,107 (321–331k) | +28% |
+
+Those are the settings, `getpid`, tracking and naming changes. The clock
+change alone was within the noise on throughput, but cut the workers' CPU per
+`GET -P 16` from 10.3 to 9.8 µs (medians; lower in each of six alternating
+pairs).
+
+What is left, largest first:
+
+- **Pipelining barely helps.** Redis 7.2 on the same rig answered `GET -P 16`
+  at about 2.4 million a second, against pg_redis's 0.3 million: a
+  connection thread still sends each command of a pipeline to the dispatcher
+  and waits for its reply before it parses the next, so sixteen commands cost
+  sixteen round trips between threads. Handing the dispatcher everything a
+  pipeline has already delivered as one batch would amortise them; it means
+  splitting the connection loop's per-command work (ACL, `MULTI`, pub/sub,
+  blocking commands, replies) from the dispatch, and has not been done.
+- **musl's allocator.** Its `malloc` and `free` take one process-wide lock,
+  so fifty connection threads and the dispatcher contend for it. A command
+  allocates about a dozen times on the way through (the parsed line and a
+  copy of it kept for the accounting after the reply, the command, the
+  reply channel, the reply, the keyspace-hit lookup). A glibc build, with
+  per-thread caches, should pay less here; a different global allocator, or
+  fewer copies of the line, would help the Alpine image.
+- **The two thread hops** (the table above's futex rows), the ceiling
+  described above.
+- At no pipelining the server was within about 20% of Redis 7.2 on this rig
+  (Redis about 287,000 `SET`s a second against 228,000), but a single
+  `redis-benchmark` thread was then close to its own limit, so that gap is an
+  upper bound.
+
+**First touch of the arena is not why `memory` measured slower than
+`memory+snapshot`.** The site's suite runs the `memory` database first, into
+an arena nothing had written, and `SET` came out 137k against 160k. Filling
+20 MB of fresh arena does cost about 20,000 more minor page faults than
+overwriting it (each worker maps each page once), but the first `SET` run
+after a fresh start was no slower than the second in quiet runs (212,993 and
+214,822; 210,970 and 212,314), and the faults land only in that first of the
+suite's five runs, which the median ignores. Run interleaved on one server,
+the two policies are the same (`SET` 212,993 and 212,993, `GET` 209,864 and
+207,900, fifteen runs each). Backing the whole arena at start was tried as a
+setting and dropped: it moved the zeroing to the postmaster but every worker
+still took a fault to map each page, with no measurable gain. The gap on the
+rig was the noise of those minutes: the same `memory` run's `GET`s, which
+allocate nothing, were as low as its `SET`s.
+
 ### Benchmarking without fooling yourself
 
 - **Point the benchmark at db 0.** The compose default is

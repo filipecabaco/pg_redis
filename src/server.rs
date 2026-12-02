@@ -1650,7 +1650,19 @@ pub struct DirtyShard(AtomicU64);
 /// Each worker's commands run on its main thread, one per process: the
 /// process picks the shard.
 fn dirty_shard() -> usize {
-    std::process::id() as usize % DIRTY_SHARDS
+    thread_local! {
+        /// The process id, read once per thread: musl's `getpid` is a system
+        /// call, and every write asks. Never set in the postmaster, which
+        /// runs no commands, so a forked process never inherits its value.
+        static SHARD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    SHARD.with(|s| {
+        s.get().unwrap_or_else(|| {
+            let shard = std::process::id() as usize % DIRTY_SHARDS;
+            s.set(Some(shard));
+            shard
+        })
+    })
 }
 
 pub fn add_dirty(n: u64) {

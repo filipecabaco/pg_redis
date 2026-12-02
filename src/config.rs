@@ -112,16 +112,55 @@ pub fn value(spec: &ConfigSpec) -> String {
         .unwrap_or_else(|| spec.default.to_string())
 }
 
+thread_local! {
+    /// What [`read`] found for each name, and the generations it was found
+    /// at: a `CONFIG SET` or a reload clears it.
+    #[allow(clippy::type_complexity)]
+    static READ: std::cell::RefCell<((u32, u32), std::collections::HashMap<String, std::rc::Rc<str>>)> =
+        std::cell::RefCell::new(((u32::MAX, u32::MAX), std::collections::HashMap::new()));
+}
+
+/// The value of `name` handed to `f`. A connection reads several settings for
+/// every command it runs, and finding one means a search of Redis's whole
+/// table and of the values `CONFIG SET` stored, so what was found is kept
+/// until either changes: every `CONFIG SET` moves `config_generation` and
+/// every reload `guc_generation`.
+fn read<T>(name: &str, f: impl FnOnce(&str) -> T) -> T {
+    let generation = (crate::server::config_generation(), guc_generation());
+    // Odd: a CONFIG SET is being written. Read it as it stands, keep nothing.
+    if generation.0 & 1 == 1 {
+        return f(&spec(name).map(value).unwrap_or_default());
+    }
+    let kept = READ.with_borrow_mut(|(at, values)| {
+        if *at != generation {
+            values.clear();
+            *at = generation;
+        }
+        values.get(name).cloned()
+    });
+    if let Some(v) = kept {
+        return f(&v);
+    }
+    // Looked up outside the borrow, so nothing it reaches can find it held.
+    let v: std::rc::Rc<str> = spec(name).map(value).unwrap_or_default().into();
+    READ.with_borrow_mut(|(at, values)| {
+        if *at == generation {
+            values.insert(name.to_string(), std::rc::Rc::clone(&v));
+        }
+    });
+    f(&v)
+}
+
 pub fn get_str(name: &str) -> String {
-    spec(name).map(value).unwrap_or_default()
+    read(name, str::to_string)
 }
 
 pub fn get_i64(name: &str) -> i64 {
-    get_str(name).trim_end_matches('%').parse().unwrap_or(0)
+    read(name, |v| v.trim_end_matches('%').parse().unwrap_or(0))
 }
 
 pub fn get_bool(name: &str) -> bool {
-    get_str(name) == "yes"
+    read(name, |v| v == "yes")
 }
 
 /// `CONFIG GET pattern [pattern ...]`: every matching parameter once, under

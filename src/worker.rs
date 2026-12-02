@@ -233,8 +233,9 @@ thread_local! {
 
 const QUEUE_LIMIT: usize = 10_000;
 
-/// How long a RESP3 connection holding subscriptions sleeps on its messages
-/// before looking at its socket again, between commands.
+/// How long a connection with no message watcher sleeps on its messages
+/// before looking at its socket again: the fallback when the watcher thread
+/// cannot be started.
 const SUBSCRIBE_POLL: Duration = Duration::from_millis(5);
 /// How long a subscribed connection waits on its client and its messages
 /// before looking again at whether it was killed or lost its permissions.
@@ -1301,6 +1302,9 @@ fn conn_loop(stream: TcpStream, cmd_tx: mpsc::SyncSender<DispatchMsg>, default_d
         }
         if !parser.has_buffered() {
             let idle_since = std::time::Instant::now();
+            // Started once the client goes quiet, and dropped at the block's
+            // end, before the next command can free the slot it sleeps on.
+            let mut watch: Option<MessageWatch> = None;
             loop {
                 adopt_handoff(
                     &mut sub_slot,
@@ -1311,17 +1315,52 @@ fn conn_loop(stream: TcpStream, cmd_tx: mpsc::SyncSender<DispatchMsg>, default_d
                     proto,
                 );
                 let ready = match (sub_slot, crate::pubsub_state()) {
-                    // Sleep until a message is published or a slice passes,
-                    // then look at the socket: whichever comes first is served.
+                    // Wait on the client and the messages together: a
+                    // SUBSCRIBE is read the moment it arrives, so a PUBLISH
+                    // sent after it finds it in place, as in Redis.
                     (Some(idx), Some(slots)) => {
-                        let tail = crate::pubsub::current_tail(slots, idx);
-                        parser.wait_readable(Duration::ZERO) || {
-                            crate::pubsub::wait_for_message(slots, idx, tail, SUBSCRIBE_POLL);
-                            deliver_messages(&mut writer, idx, proto);
-                            parser.wait_readable(Duration::ZERO)
+                        if watch.as_ref().is_some_and(|w| w.idx != idx) {
+                            watch = None;
+                        }
+                        if watch.is_none() {
+                            if parser.wait_readable(Duration::ZERO) {
+                                true
+                            } else {
+                                let tail = crate::pubsub::current_tail(slots, idx);
+                                watch = MessageWatch::start(slots, idx).ok();
+                                if watch.is_none() {
+                                    // Nothing to wait on but the socket: the
+                                    // old slices, in which messages still move.
+                                    crate::pubsub::wait_for_message(
+                                        slots,
+                                        idx,
+                                        tail,
+                                        SUBSCRIBE_POLL,
+                                    );
+                                    deliver_messages(&mut writer, idx, proto);
+                                    parser.wait_readable(Duration::ZERO)
+                                } else {
+                                    // Published before the watch began.
+                                    deliver_messages(&mut writer, idx, proto);
+                                    false
+                                }
+                            }
+                        } else if let Some(w) = watch.as_mut() {
+                            let (client_ready, message) =
+                                parser.wait_readable_or(&w.woken, SUBSCRIBE_RECHECK);
+                            if message {
+                                w.clear();
+                                deliver_messages(&mut writer, idx, proto);
+                            }
+                            client_ready
+                        } else {
+                            false
                         }
                     }
-                    _ => parser.wait_readable(Duration::from_millis(100)),
+                    _ => {
+                        watch = None;
+                        parser.wait_readable(Duration::from_millis(100))
+                    }
                 };
                 if ready {
                     break;
@@ -3020,10 +3059,10 @@ impl Drop for MessageWatch {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            while !thread.is_finished() {
-                crate::pubsub::wake_waiter(self.slots, self.idx);
-                std::thread::sleep(Duration::from_micros(100));
-            }
+            // Moves the word the thread sleeps on, so it wakes whether it is
+            // asleep yet or about to be, and sees the stop: no timed wait
+            // stands between a command and its reply.
+            crate::pubsub::wake_waiter(self.slots, self.idx);
             let _ = thread.join();
         }
     }

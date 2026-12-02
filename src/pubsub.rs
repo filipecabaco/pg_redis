@@ -721,11 +721,13 @@ pub fn wait_for_message(slots: &Slots, idx: usize, seen_tail: u32, timeout: std:
 }
 
 /// Wake whoever sleeps in [`wait_for_message`] on slot `idx` without queuing
-/// anything: the owner's message watcher, told to stop.
+/// anything: the owner's message watcher, told to stop. The word moves, as a
+/// publish moves it, so a waiter about to sleep cannot miss it: its sleep
+/// starts only while the word still holds what it last saw.
 pub fn wake_waiter(slots: &Slots, idx: usize) {
     let l = lock(slots);
     if let Some(s) = l.inner.sub(idx) {
-        crate::sys::futex_wake(&s.seq);
+        s.wake();
     }
 }
 

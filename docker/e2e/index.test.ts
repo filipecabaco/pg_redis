@@ -2496,6 +2496,30 @@ describe("Pub/Sub in subscribed mode", () => {
 		}
 	}, 15_000);
 
+	// redis-py 8 speaks RESP3, where a subscribed connection can run any
+	// command, and channels_redis publishes a few milliseconds after it
+	// subscribes: the subscription must already hold then too.
+	test("on RESP3, a SUBSCRIBE takes effect before a PUBLISH 3 ms behind it", async () => {
+		const sub = await new RawRedis().connect();
+		const pub = await new RawRedis().connect();
+		try {
+			await sub.send("HELLO", "3");
+			await sub.send("SUBSCRIBE", "sm3:first");
+			for (let i = 0; i < 5; i++) {
+				await Bun.sleep(600);
+				const channel = `sm3:late:${i}`;
+				const confirmed = sub.send("SUBSCRIBE", channel);
+				await Bun.sleep(3);
+				expect(integerReply(await pub.send("PUBLISH", channel, `m${i}`))).toBe(1);
+				expect((await confirmed).toString()).toContain(channel);
+				expect((await sub.next()).toString()).toContain(`m${i}`);
+			}
+		} finally {
+			sub.close();
+			pub.close();
+		}
+	}, 15_000);
+
 	test("MONITOR shows what a subscribed client sends", async () => {
 		const monitor = await new RawRedis().connect();
 		const sub = await new RawRedis().connect();

@@ -233,14 +233,13 @@ thread_local! {
 
 const QUEUE_LIMIT: usize = 10_000;
 
-/// How long a subscribed connection blocks on the socket each time round the
-/// loop before going back to waiting for published messages.
+/// How long a RESP3 connection holding subscriptions sleeps on its messages
+/// before looking at its socket again, between commands.
 const SUBSCRIBE_POLL: Duration = Duration::from_millis(5);
-/// How long a subscriber sleeps between socket polls, backing off from the
-/// first to the second while it stays silent. Not delivery latency — a publish
-/// wakes the sleeper — only how long a command from a quiet subscriber waits.
-const SUBSCRIBE_WAIT_MIN: Duration = Duration::from_millis(5);
-const SUBSCRIBE_WAIT_MAX: Duration = Duration::from_millis(250);
+/// How long a subscribed connection waits on its client and its messages
+/// before looking again at whether it was killed or lost its permissions.
+/// Neither a command nor a message waits on it: either wakes the wait.
+const SUBSCRIBE_RECHECK: Duration = Duration::from_millis(250);
 /// How long a write to a subscriber waits for it to read before looking
 /// again at whether the connection is to close: its queue past
 /// `client-output-buffer-limit pubsub`, or a CLIENT KILL. Redis closes such a
@@ -2359,6 +2358,7 @@ fn conn_loop(stream: TcpStream, cmd_tx: mpsc::SyncSender<DispatchMsg>, default_d
                     &mut parser,
                     (&client, &session),
                     proto,
+                    db,
                     channels,
                     SubKind::Channel,
                     crate::pubsub::slot_alloc_and_subscribe,
@@ -2390,6 +2390,7 @@ fn conn_loop(stream: TcpStream, cmd_tx: mpsc::SyncSender<DispatchMsg>, default_d
                     &mut parser,
                     (&client, &session),
                     proto,
+                    db,
                     &stored,
                     SubKind::Shard,
                     crate::pubsub::slot_alloc_and_subscribe,
@@ -2417,6 +2418,7 @@ fn conn_loop(stream: TcpStream, cmd_tx: mpsc::SyncSender<DispatchMsg>, default_d
                     &mut parser,
                     (&client, &session),
                     proto,
+                    db,
                     patterns,
                     SubKind::Pattern,
                     crate::pubsub::slot_alloc_and_psubscribe,
@@ -2918,6 +2920,7 @@ fn enter_subscribe_mode(
     parser: &mut crate::resp::RespParser,
     who: (&crate::server::ClientHandle, &crate::acl::Session),
     proto: u8,
+    db: u8,
     items: &[Vec<u8>],
     kind: SubKind,
     alloc_fn: impl Fn(&'static crate::pubsub::Slots, u64, &[Vec<u8>]) -> Option<(usize, u32)>,
@@ -2945,7 +2948,83 @@ fn enter_subscribe_mode(
             write_bulk_string(writer, crate::pubsub::shown_name(&items[0])).ok();
             write_integer(writer, 1).ok();
             confirm_subscriptions(writer, slots, idx, proto, &items[1..], kind);
-            subscribe_loop(writer, parser, idx, proto, who)
+            subscribe_loop(writer, parser, idx, (proto, db), who)
+        }
+    }
+}
+
+/// Turns the publishes to a subscriber's slot into bytes on a local socket, so
+/// its connection can wait on its client and its messages in one `poll`: a
+/// publisher in another worker can only wake a futex, and a futex cannot be
+/// polled alongside a socket. One thread per subscribed connection, asleep on
+/// the slot's futex until a message lands.
+struct MessageWatch {
+    slots: &'static crate::pubsub::Slots,
+    idx: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    woken: std::os::unix::net::UnixStream,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MessageWatch {
+    /// Start watching. Messages already queued are the connection's to drain:
+    /// only the ones published from here on are signalled.
+    fn start(slots: &'static crate::pubsub::Slots, idx: usize) -> io::Result<Self> {
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+        let (woken, mut wake) = std::os::unix::net::UnixStream::pair()?;
+        woken.set_nonblocking(true)?;
+        // A full socket already holds a wake-up the connection has not read.
+        wake.set_nonblocking(true)?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("pg_redis-subscriber".into())
+            .spawn(move || {
+                let mut seen = crate::pubsub::current_tail(slots, idx);
+                while !stopping.load(Ordering::Acquire) {
+                    // Returns at once if a message landed since `seen` was
+                    // read, so none slips between the look and the sleep.
+                    let slept = std::time::Instant::now();
+                    crate::pubsub::wait_for_message(slots, idx, seen, Duration::from_secs(1));
+                    let now = crate::pubsub::current_tail(slots, idx);
+                    if now != seen {
+                        seen = now;
+                        let _ = wake.write(&[1]);
+                    } else if slept.elapsed() < Duration::from_millis(1) {
+                        // Back at once with nothing new: the slot is going
+                        // away, or a stop is on its way. Don't spin on it.
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })?;
+        Ok(Self {
+            slots,
+            idx,
+            stop,
+            woken,
+            thread: Some(thread),
+        })
+    }
+
+    /// Empty the wake-ups: the messages themselves are drained from the slot.
+    fn clear(&mut self) {
+        use std::io::Read as _;
+        let mut buf = [0u8; 64];
+        while matches!(self.woken.read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+impl Drop for MessageWatch {
+    /// Stop and join the thread before the slot it sleeps on can be freed.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() {
+                crate::pubsub::wake_waiter(self.slots, self.idx);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            let _ = thread.join();
         }
     }
 }
@@ -2954,28 +3033,30 @@ fn subscribe_loop(
     writer: &mut ConnWriter,
     parser: &mut crate::resp::RespParser,
     slot_idx: usize,
-    proto: u8,
+    (proto, db): (u8, u8),
     (client, session): (&crate::server::ClientHandle, &crate::acl::Session),
 ) -> bool {
     // Capture state once — these pointers are stable for the lifetime of the process.
     let Some(slots) = crate::pubsub_state() else {
         return true;
     };
-    // Short enough that a command sent by a subscribed client is noticed
-    // promptly, long enough that an idle subscriber is not spinning on it.
-    // Message delivery does not depend on this: the wait below is woken by the
-    // publisher.
+    // A command is read only once the socket has something, so the read never
+    // waits; the timeout only bounds a command that arrives in pieces.
     parser.set_read_timeout(Some(SUBSCRIBE_POLL)).ok();
     let mut keep_conn = true;
     let mut slot_freed = false;
-    let mut idle_wait = SUBSCRIBE_WAIT_MIN;
     writer.limit_stalls(slot_idx);
+    // Started before the first drain, so a message published after it is
+    // either drained below or wakes the wait.
+    let mut watch = match MessageWatch::start(slots, slot_idx) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("pg_redis: could not watch a subscriber's messages: {e}");
+            None
+        }
+    };
 
     'outer: loop {
-        // Snapshot before draining, so a publish that lands between the drain
-        // and the wait makes the wait return immediately instead of sleeping.
-        let seen_tail = crate::pubsub::current_tail(slots, slot_idx);
-
         // Drain ring buffer — lock-free, safe from any thread (AtomicU32, no pg_sys)
         loop {
             match crate::pubsub::poll_message(slots, slot_idx) {
@@ -3001,14 +3082,37 @@ fn subscribe_loop(
             break 'outer;
         }
 
+        // Wait for the client or a message, whichever is first: a SUBSCRIBE
+        // takes effect as soon as it arrives, as in Redis, so a PUBLISH sent
+        // right after it is not lost. A pipelined command already buffered is
+        // read without waiting.
+        if !parser.has_buffered() {
+            if watch.is_none() {
+                watch = MessageWatch::start(slots, slot_idx).ok();
+            }
+            let client_ready = match watch.as_mut() {
+                Some(w) => {
+                    let (client_ready, message) =
+                        parser.wait_readable_or(&w.woken, SUBSCRIBE_RECHECK);
+                    if message {
+                        w.clear();
+                    }
+                    client_ready
+                }
+                // No thread to watch the messages: look at the socket in
+                // short slices, draining between them.
+                None => parser.wait_readable(SUBSCRIBE_POLL),
+            };
+            if !client_ready {
+                continue;
+            }
+        }
+
         let parts = match parser.read_command() {
+            // Readable, but the command has not all arrived yet.
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                // No client command pending. Sleep until the publisher wakes us
-                // rather than immediately polling the socket again.
-                crate::pubsub::wait_for_message(slots, slot_idx, seen_tail, idle_wait);
-                idle_wait = (idle_wait * 2).min(SUBSCRIBE_WAIT_MAX);
                 continue;
             }
             Err(e) => {
@@ -3022,13 +3126,14 @@ fn subscribe_loop(
             Ok(p) if p.is_empty() => continue,
             Ok(p) => p,
         };
-        // The client is talking; go back to acknowledging quickly.
-        idle_wait = SUBSCRIBE_WAIT_MIN;
         if let Some(e) = acl_refusal(client, session, &parts) {
             write_error(writer, &e).ok();
             writer.flush().ok();
             continue;
         }
+        // MONITOR sees what a subscribed client sends, as in Redis:
+        // UNSUBSCRIBE and PUNSUBSCRIBE included.
+        feed_monitors(&parts, db, client);
 
         let cmd_name = parts
             .first()
@@ -3039,6 +3144,14 @@ fn subscribe_loop(
         } else {
             &[][..]
         };
+        // The watcher sleeps on the slot: stop it before anything that can
+        // free the slot. It is started again if the connection stays.
+        if matches!(
+            cmd_name.as_str(),
+            "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" | "RESET" | "QUIT"
+        ) {
+            watch = None;
+        }
 
         match cmd_name.as_str() {
             "SUBSCRIBE" if !args.is_empty() => {
@@ -3130,6 +3243,8 @@ fn subscribe_loop(
         }
     }
 
+    // Joined before the slot it sleeps on is freed.
+    drop(watch);
     if !slot_freed {
         crate::pubsub::slot_free(slots, slot_idx);
     }

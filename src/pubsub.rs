@@ -720,6 +720,15 @@ pub fn wait_for_message(slots: &Slots, idx: usize, seen_tail: u32, timeout: std:
     crate::sys::futex_wait(unsafe { &*word }, seen_tail, timeout);
 }
 
+/// Wake whoever sleeps in [`wait_for_message`] on slot `idx` without queuing
+/// anything: the owner's message watcher, told to stop.
+pub fn wake_waiter(slots: &Slots, idx: usize) {
+    let l = lock(slots);
+    if let Some(s) = l.inner.sub(idx) {
+        crate::sys::futex_wake(&s.seq);
+    }
+}
+
 /// Whether slot `idx` went past an output limit and must be disconnected.
 pub fn overflowed(slots: &Slots, idx: usize) -> bool {
     let l = lock(slots);

@@ -69,6 +69,16 @@ impl RespParser<TcpStream> {
     pub fn wait_readable(&self, timeout: Duration) -> bool {
         crate::sys::wait_readable(self.reader.get_ref(), timeout)
     }
+
+    /// Wait up to `timeout` for the client to send something or `other` to
+    /// become readable, whichever is first: which of the two is ready.
+    pub fn wait_readable_or(
+        &self,
+        other: &impl std::os::fd::AsFd,
+        timeout: Duration,
+    ) -> (bool, bool) {
+        crate::sys::wait_either(self.reader.get_ref(), other, timeout)
+    }
 }
 
 impl<R: Read> RespParser<R> {

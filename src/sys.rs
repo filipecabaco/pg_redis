@@ -38,6 +38,22 @@ pub fn wait_readable(stream: &impl std::os::fd::AsFd, timeout: Duration) -> bool
     )
 }
 
+/// Wait up to `timeout` for either of two descriptors to become readable (or
+/// hang up). Which of them is, in order; neither when the time ran out.
+pub fn wait_either(
+    a: &impl std::os::fd::AsFd,
+    b: &impl std::os::fd::AsFd,
+    timeout: Duration,
+) -> (bool, bool) {
+    use rustix::event::{PollFd, PollFlags};
+    let mut fds = [PollFd::new(a, PollFlags::IN), PollFd::new(b, PollFlags::IN)];
+    if !matches!(rustix::event::poll(&mut fds, Some(&timespec(timeout))), Ok(n) if n > 0) {
+        return (false, false);
+    }
+    let ready = |f: &PollFd<'_>| !f.revents().is_empty();
+    (ready(&fds[0]), ready(&fds[1]))
+}
+
 /// This process's user and system CPU time, in seconds: the 14th and 15th
 /// fields of `/proc/self/stat`, in clock ticks. Zero where there is no
 /// `/proc` — a development machine, not a server.

@@ -74,6 +74,23 @@ describe("Authentication", () => {
 		}
 	});
 
+	// Lettuce, and Spring Data Redis on it, check the protocol a connection
+	// negotiated from CLIENT INFO.
+	test("CLIENT INFO and CLIENT LIST report the protocol HELLO chose", async () => {
+		const conn = await new RawRedis().connect();
+		try {
+			expect((await conn.send("CLIENT", "INFO")).toString()).toContain(" resp=2 ");
+			await conn.send("HELLO", "3");
+			expect((await conn.send("CLIENT", "INFO")).toString()).toContain(" resp=3 ");
+			const id = integerReply(await conn.send("CLIENT", "ID"));
+			expect((await conn.send("CLIENT", "LIST", "ID", String(id))).toString()).toContain(" resp=3 ");
+			await conn.send("HELLO", "2");
+			expect((await conn.send("CLIENT", "INFO")).toString()).toContain(" resp=2 ");
+		} finally {
+			conn.close();
+		}
+	});
+
 	test("GET before AUTH returns NOAUTH", async () => {
 		const noAuthClient = new Bun.RedisClient(
 			`redis://${REDIS_HOST}:${REDIS_PORT}`,
@@ -2449,6 +2466,57 @@ describe("Sharded Pub/Sub", () => {
 			type: "sunsubscribe",
 			data: ["a", 0],
 		});
+	});
+});
+
+describe("Pub/Sub in subscribed mode", () => {
+	// redis-py, and so Celery's result consumer and channels_redis, send a
+	// SUBSCRIBE on a subscribed connection without reading its reply, and
+	// publish right after. The subscription must already hold by then.
+	// A subscriber that has sat quiet for a while is the case: an idle wait
+	// that only a publish could end used to hold the SUBSCRIBE for up to a
+	// quarter of a second.
+	test("a SUBSCRIBE takes effect before the next PUBLISH, its reply unread", async () => {
+		const sub = await new RawRedis().connect();
+		const pub = await new RawRedis().connect();
+		try {
+			await sub.send("SUBSCRIBE", "sm:first");
+			for (let i = 0; i < 5; i++) {
+				await Bun.sleep(600);
+				const channel = `sm:late:${i}`;
+				const confirmed = sub.send("SUBSCRIBE", channel);
+				await Bun.sleep(20);
+				expect(integerReply(await pub.send("PUBLISH", channel, `m${i}`))).toBe(1);
+				expect((await confirmed).toString()).toContain(channel);
+				expect((await sub.next()).toString()).toContain(`m${i}`);
+			}
+		} finally {
+			sub.close();
+			pub.close();
+		}
+	}, 15_000);
+
+	test("MONITOR shows what a subscribed client sends", async () => {
+		const monitor = await new RawRedis().connect();
+		const sub = await new RawRedis().connect();
+		try {
+			await monitor.send("MONITOR");
+			await sub.send("SUBSCRIBE", "sm:mon");
+			await sub.send("UNSUBSCRIBE", "sm:mon");
+			await sub.send("PSUBSCRIBE", "sm:p*");
+			await sub.send("PUNSUBSCRIBE", "sm:p*");
+			// Out of subscribe mode again: an ordinary command marks the end.
+			await sub.send("ECHO", "sm:done");
+			let seen = "";
+			while (!seen.includes('"sm:done"')) seen += (await monitor.next()).toString();
+			expect(seen).toContain('"SUBSCRIBE" "sm:mon"');
+			expect(seen).toContain('"UNSUBSCRIBE" "sm:mon"');
+			expect(seen).toContain('"PSUBSCRIBE" "sm:p*"');
+			expect(seen).toContain('"PUNSUBSCRIBE" "sm:p*"');
+		} finally {
+			sub.close();
+			monitor.close();
+		}
 	});
 });
 

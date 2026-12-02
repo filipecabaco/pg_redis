@@ -141,17 +141,22 @@ export function replyEnd(buf: Buffer, from = 0): number {
 	// An array is a header and then that many replies, each of which has to be
 	// walked: stopping at the header would leave the elements in the buffer and
 	// hand them to whatever command replies next.
-	if (buf[from] === 0x2a) {
+	// RESP3's set (~) and push (>) walk the same way, a map (%) and an
+	// attribute (|) two replies per entry; an attribute then precedes the
+	// reply it describes.
+	const perEntry = { 0x2a: 1, 0x7e: 1, 0x3e: 1, 0x25: 2, 0x7c: 2 }[buf[from]];
+	if (perEntry !== undefined) {
 		const count = Number(buf.subarray(from + 1, head).toString());
 		let cur = head + 2;
-		for (let i = 0; i < count; i++) {
+		for (let i = 0; i < Math.max(count, 0) * perEntry; i++) {
 			cur = replyEnd(buf, cur);
 			if (cur < 0) return -1;
 		}
-		return cur;
+		return buf[from] === 0x7c ? replyEnd(buf, cur) : cur;
 	}
-	// Bulk strings carry a length; every other reply type ends at the newline.
-	if (buf[from] !== 0x24) return head + 2;
+	// Bulk strings, RESP3 verbatim strings (=) and blob errors (!) carry a
+	// length; every other reply type ends at the newline.
+	if (buf[from] !== 0x24 && buf[from] !== 0x3d && buf[from] !== 0x21) return head + 2;
 	const len = Number(buf.subarray(from + 1, head).toString());
 	if (len < 0) return head + 2;
 	const end = head + 2 + len + 2;

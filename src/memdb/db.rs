@@ -1441,8 +1441,8 @@ impl<A: Allocator + Clone> Store for Db<A> {
         fields: &[Vec<u8>],
         at_ms: i64,
         cond: ExpireCond,
+        now: i64,
     ) -> Out<Option<Vec<i64>>> {
-        let now = now_ms();
         let (seed, a) = (self.seed, self.keys.alloc());
         let Some(r) = self.hash_ref(key) else {
             return Ok(None);

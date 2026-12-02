@@ -184,13 +184,17 @@ pub trait Store {
     /// each named field in turn, as `hashTypeSetEx` takes them, with its
     /// reply (`hfe::SET`, `NOT_MET`, `DELETED` for a deadline already past,
     /// `NO_FIELD` for one missing or past its deadline). `None` when no hash
-    /// is there.
+    /// is there. `now_ms` is the clock the command read once, the one a
+    /// relative deadline was worked out from: judged against it, as Valkey
+    /// judges against its command time snapshot, a positive TTL is never
+    /// already past however long the command takes to get here.
     fn hexpire(
         &mut self,
         key: &[u8],
         fields: &[Vec<u8>],
         at_ms: i64,
         cond: ExpireCond,
+        now_ms: i64,
     ) -> Out<Option<Vec<i64>>>;
     /// Each named field's deadline; `None` when no hash is there.
     fn httl(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<FieldTtl>>>;
@@ -2472,10 +2476,10 @@ impl Store for SqlStore<'_, '_> {
         fields: &[Vec<u8>],
         at_ms: i64,
         cond: ExpireCond,
+        now_ms: i64,
     ) -> Out<Option<Vec<i64>>> {
         use crate::hfe::{DELETED, NO_FIELD, NOT_MET, SET};
         let db = self.db;
-        let now_ms = crate::server::now_ms();
         let Some((_, mut held)) = self.field_deadlines("HEXPIRE", key, fields, true)? else {
             return Ok(None);
         };

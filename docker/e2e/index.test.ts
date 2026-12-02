@@ -5976,7 +5976,9 @@ describe("Hash field TTLs", () => {
 				);
 			}
 			await raw.send("DEL", "hfe:race");
-		});
+			// 320 racing writes on the tables, then a 2.5 s wait for the
+			// cycle: past bun's 5 s default on a slow runner.
+		}, 20_000);
 	}
 
 	test("MOVE and SWAPDB carry field TTLs across the halves", async () => {

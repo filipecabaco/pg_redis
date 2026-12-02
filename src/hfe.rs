@@ -236,7 +236,7 @@ fn run_line(store: &mut dyn Store, op: Op, key: &[u8], args: &[Vec<u8>]) -> Out<
             },
         ) => {
             let codes = store
-                .hexpire(key, fields, at_ms, cond)?
+                .hexpire(key, fields, at_ms, cond, now_ms)?
                 .unwrap_or_else(|| vec![NO_FIELD; fields.len()]);
             // A deadline already passed removes the field as the expiry
             // cycle would, and is counted as it counts.

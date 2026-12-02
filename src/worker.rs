@@ -815,6 +815,9 @@ fn run_dispatch_batch(
     // `guarded`: in a subtransaction of its own (`in_subtransaction`), or
     // as a plain statement of a batch that `run_flat` can roll back whole.
     STEP_USEC.with_borrow_mut(Vec::clear);
+    // Only an EXEC's steps are read (`slowlog_exec_steps`), and an EXEC is
+    // never retried: a batch of other clients' commands skips the clock.
+    let time_steps = !retry_conflicts;
     // Only a batch with a read lookup in it keeps tallies.
     TALLIES.with_borrow_mut(|t| {
         t.clear();
@@ -880,11 +883,17 @@ fn run_dispatch_batch(
             .enumerate()
             .map(|(i, ((cmd, db), origin))| {
                 crate::tracking::set_origin(*origin);
-                let started = Instant::now();
+                // One reading of the clock for the whole command, Redis's
+                // `commandTimeSnapshot`: its expiry checks and access times
+                // otherwise read it again for every key.
+                let _now = crate::server::freeze_time();
+                let started = time_steps.then(Instant::now);
                 let lazy = crate::lazyfree::before(cmd, *db, &mut |d, c| probe(None, d, c));
                 let before = crate::notify::before(cmd, *db, &mut |d, k| exists(None, d, k));
                 let r = cmd.execute_mem(*db);
-                STEP_USEC.with_borrow_mut(|t| t.push(started.elapsed().as_micros() as i64));
+                if let Some(started) = started {
+                    STEP_USEC.with_borrow_mut(|t| t.push(started.elapsed().as_micros() as i64));
+                }
                 crate::notify::after(before, cmd, *db, &r, &mut |d, k| exists(None, d, k));
                 crate::lazyfree::after(lazy, &r);
                 if let Some(l) = looks.get(i).and_then(Option::as_ref) {
@@ -1370,7 +1379,13 @@ fn conn_loop(stream: TcpStream, cmd_tx: mpsc::SyncSender<DispatchMsg>, default_d
         writer.pending_read = Some(PendingRead {
             slot: client.slot(),
             id: client.id,
-            args: parts.clone(),
+            // Only a client that tracks has its reads remembered, and only
+            // CLIENT TRACKING, which is not a read, turns that on.
+            args: if tracking_on(&client) {
+                parts.clone()
+            } else {
+                Vec::new()
+            },
             multi,
             exec: Vec::new(),
         });
@@ -3942,8 +3957,19 @@ pub(crate) fn stat_index(name: &str) -> Option<usize> {
 /// The name a command line is counted under: `config|get` for a container's
 /// subcommand, the command itself otherwise.
 pub(crate) fn stat_name(parts: &[Vec<u8>]) -> String {
+    // The commands with subcommands, so every other command (nearly every
+    // one a client sends) is named without building a `top|sub` to look up.
+    static CONTAINERS: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            crate::redis_tables::COMMANDS
+                .iter()
+                .filter_map(|c| c.name.split_once('|').map(|(top, _)| top))
+                .collect()
+        });
     let top = String::from_utf8_lossy(&parts[0]).to_ascii_lowercase();
-    if let Some(sub) = parts.get(1) {
+    if CONTAINERS.contains(top.as_str())
+        && let Some(sub) = parts.get(1)
+    {
         let full = format!(
             "{top}|{}",
             String::from_utf8_lossy(sub).to_ascii_lowercase()

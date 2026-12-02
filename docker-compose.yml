@@ -86,6 +86,25 @@ services:
     command: ["bun", "run", "parity.ts"]
     profiles: ["parity"]
 
+  # The commands newer than Redis 7.2, diffed against Valkey instead: the
+  # hash-field TTL family. Its own case list and baseline (parity.ts --valkey).
+  parity-valkey:
+    build: ./docker/e2e
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    environment:
+      PG_REDIS_HOST: postgres
+      PG_REDIS_PORT: "6379"
+      PG_REDIS_PASSWORD: testpass
+      REDIS_REF_HOST: valkey
+      REDIS_REF_PORT: "6379"
+      REDIS_REF_PASSWORD: testpass
+    command: ["bun", "run", "parity.ts", "--valkey"]
+    profiles: ["parity-valkey"]
+
   # Redis's own Tcl suite, against pg_redis as an external server. Its client
   # cannot AUTH, so run this profile with PG_REDIS_PASSWORD set to empty, and
   # with PG_REDIS_DEFAULT_DB=0 so its --singledb pass reaches the memory half.
@@ -125,3 +144,18 @@ services:
       timeout: 5s
       retries: 15
     profiles: ["bench", "parity"]
+
+  valkey:
+    # The reference for the commands Redis 7.2 lacks. Redis 7.2 is the last
+    # BSD-licensed Redis; Valkey is its BSD-licensed fork, pinned to the
+    # release whose behaviour pg_redis matches. The Debian image, as for
+    # Redis. DEBUG is on: the harness stops the expiry cycle to look at a
+    # field past its TTL before it is reaped.
+    image: valkey/valkey:9.2.1
+    command: ["valkey-server", "--requirepass", "testpass", "--enable-debug-command", "yes"]
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a testpass ping | grep -q PONG"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    profiles: ["parity-valkey"]

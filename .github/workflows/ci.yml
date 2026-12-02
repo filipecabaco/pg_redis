@@ -399,7 +399,9 @@ jobs:
   # Every reply diffed against a real Redis, both halves, in one run. A gate on
   # *new* differences only: the ones already known are recorded in
   # docker/e2e/parity-baseline.json, so this fails when a change moves pg_redis
-  # further from Redis, not because the gap exists.
+  # further from Redis, not because the gap exists. Then the commands newer
+  # than Redis 7.2 against Valkey 9.2.1, gated the same way on their own
+  # baseline, docker/e2e/parity-valkey-baseline.json.
   #
   # The arm64 leg compares against arm64 Redis, whose replies differ from
   # x86-64 Redis in a few float digits. Those entries are in the baseline with a
@@ -435,8 +437,8 @@ jobs:
           tags: pg_redis:latest
           cache-from: type=local,src=/tmp/.buildx-cache
 
-      - name: Build parity image
-        run: docker compose --profile parity build parity
+      - name: Build parity images
+        run: docker compose --profile parity --profile parity-valkey build parity parity-valkey
 
       - name: Diff every reply against Redis
         run: |
@@ -448,6 +450,19 @@ jobs:
       - name: Print logs on failure
         if: failure()
         run: docker compose --profile parity logs
+
+      - name: Diff the commands newer than Redis 7.2 against Valkey
+        if: success() || failure()
+        run: |
+          docker compose --profile parity down -v
+          docker compose --profile parity-valkey up \
+            --no-build \
+            --exit-code-from parity-valkey \
+            --abort-on-container-exit
+
+      - name: Print the Valkey run's logs on failure
+        if: failure()
+        run: docker compose --profile parity-valkey logs
 
   # Benchmarks: the pull request against main, published on the pull request
   # rather than buried in a log, in one comment that each run updates.

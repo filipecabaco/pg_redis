@@ -100,6 +100,20 @@ run = [
   "docker compose --profile parity down -v",
 ]
 
+[tasks.parity-valkey]
+description = "Diff the commands newer than Redis 7.2 against Valkey 9.2.1 (both halves)"
+run = [
+  "docker compose -f docker-compose.yml -f docker-compose.noports.yml --profile parity-valkey up --build --abort-on-container-exit --exit-code-from parity-valkey",
+  "docker compose --profile parity-valkey down -v",
+]
+
+[tasks.parity-valkey-update]
+description = "Re-record the Valkey parity baseline after a difference is fixed or accepted"
+run = [
+  "docker compose -f docker-compose.yml -f docker-compose.noports.yml --profile parity-valkey run --build --rm -v $PWD/docker/e2e:/app parity-valkey bun run parity.ts --valkey --update-baseline",
+  "docker compose --profile parity-valkey down -v",
+]
+
 [tasks.acceptance]
 description = "Run Redis's own Tcl test suite against pg_redis (both halves), gated on the baseline"
 env = { PG_REDIS_PASSWORD = "", PG_REDIS_DEFAULT_DB = "0" }

@@ -182,9 +182,26 @@ sorted set whose scores are all 1 (`src/composite.rs`), and the parity case
 "Sorted-set arithmetic over plain sets" covers it.
 
 `ZPOPMIN` being O(entries in the database) is a performance defect and not a
-parity difference, so it is not counted here. On the memory half it is
-history: since phase 6 a sorted set keeps its members in score
-order (`src/memdb/zset.rs`), and `ZPOPMIN` takes them from the front.
+parity difference, so it is not counted here. It is history on both halves,
+and so are the pops and draws that had the same kind of defect. On the memory
+half a sorted set keeps its members in score order (`src/memdb/zset.rs`)
+since phase 6, but finding one still walked every block, so `ZPOPMAX`,
+`ZRANK` and a range by rank were O(n/128); a binary search over the blocks and
+a Fenwick tree of their lengths make them O(log n). `SPOP`, `SRANDMEMBER`,
+`ZRANDMEMBER` and `HRANDFIELD` built an array of every position for each
+draw, O(n); they are O(count) now. On the logged half `ZPOPMIN`, `ZPOPMAX`,
+`LPOP` and `RPOP` used the right index but their cached generic plans joined
+the rows back to the table over a scan of all of it, and `SPOP`,
+`SRANDMEMBER` and `ZRANDMEMBER` sorted the whole collection by `random()`.
+They now go through an index each, the draws through a random `draw` column,
+which is exactly uniform up to 64 members and within about 12% of uniform
+per member past that
+([Pops and random members on the tables](IMPLEMENTATION.md#pops-and-random-members-on-the-tables)).
+The rewrite also fixed a wrong answer no parity case could see: on the logged
+half `SRANDMEMBER key -N` and `ZRANDMEMBER key -N` drew once and repeated that
+member N times, because the subquery choosing it did not depend on the row of
+`generate_series` and was evaluated once. The e2e uniformity tests now catch
+it.
 
 ### The stale-collection read was bigger than this table said
 

@@ -6934,3 +6934,180 @@ describe("ACL", () => {
 		c.close();
 	});
 });
+
+// Pops and random draws cost what Redis's do whatever the collection's size:
+// O(1) for SPOP, SRANDMEMBER and ZRANDMEMBER, O(log n) for ZPOPMIN and
+// ZPOPMAX. On the memory half a draw takes a random position; on the logged
+// half a random point in each member's `draw` column, through an index. These
+// check the answers stay Redis's on large collections, and that the draws
+// reach every member about equally often.
+for (const half of HALVES) {
+	describe(`Pops and random members at scale (${half})`, () => {
+		let conn: RawRedis;
+		const db = half === "cache" ? 0 : 8;
+		const N = 20_000;
+
+		/** One command's decoded reply. */
+		const cmd = async (...args: string[]) => decode(await conn.send(...args));
+
+		/** Members m0..m{n-1} in `key`, a thousand to a command. */
+		async function fill(kind: "set" | "zset" | "list", key: string, n: number) {
+			await conn.send("DEL", key);
+			const sends: Promise<Buffer>[] = [];
+			for (let at = 0; at < n; at += 1000) {
+				const ids = Array.from({ length: Math.min(1000, n - at) }, (_, i) => at + i);
+				if (kind === "set") sends.push(conn.send("SADD", key, ...ids.map((i) => `m${i}`)));
+				if (kind === "zset")
+					sends.push(conn.send("ZADD", key, ...ids.flatMap((i) => [String(i), `m${i}`])));
+				if (kind === "list") sends.push(conn.send("RPUSH", key, ...ids.map((i) => `m${i}`)));
+			}
+			await Promise.all(sends);
+		}
+
+		/** How often each member came up, and the spread of those counts. */
+		function spread(picks: string[], members: number) {
+			const counts = new Map<string, number>();
+			for (const p of picks) counts.set(p, (counts.get(p) ?? 0) + 1);
+			const values = [...counts.values()];
+			const mean = picks.length / members;
+			const sd = Math.sqrt(values.reduce((a, c) => a + (c - mean) ** 2, 0) / members);
+			return { seen: counts.size, min: Math.min(...values), max: Math.max(...values), cv: sd / mean };
+		}
+
+		beforeAll(async () => {
+			conn = await new RawRedis().connect();
+			await conn.send("SELECT", String(db));
+		});
+
+		afterAll(async () => {
+			await conn.send("DEL", "ps:s", "ps:z", "ps:l", "ps:u", "ps:str", "ps:small");
+			conn.close();
+		});
+
+		test("SPOP and SRANDMEMBER on a large set answer as Redis does", async () => {
+			await fill("set", "ps:s", N);
+			const one = (await cmd("SPOP", "ps:s")) as string;
+			expect(one).toMatch(/^m\d+$/);
+			expect(await cmd("SISMEMBER", "ps:s", one)).toBe(0);
+			const five = (await cmd("SPOP", "ps:s", "5")) as string[];
+			expect(new Set(five).size).toBe(5);
+			expect(five).not.toContain(one);
+			for (const m of five) expect(await cmd("SISMEMBER", "ps:s", m)).toBe(0);
+			expect(await cmd("SCARD", "ps:s")).toBe(N - 6);
+			const ten = (await cmd("SRANDMEMBER", "ps:s", "10")) as string[];
+			expect(new Set(ten).size).toBe(10);
+			for (const m of ten) expect(await cmd("SISMEMBER", "ps:s", m)).toBe(1);
+			expect(((await cmd("SRANDMEMBER", "ps:s", "-10")) as string[]).length).toBe(10);
+			expect(await cmd("SRANDMEMBER", "ps:s", "0")).toEqual([]);
+			expect(await cmd("SCARD", "ps:s")).toBe(N - 6);
+			// A large count still pops distinct members, and only those.
+			const many = (await cmd("SPOP", "ps:s", "3000")) as string[];
+			expect(new Set(many).size).toBe(3000);
+			expect(await cmd("SCARD", "ps:s")).toBe(N - 3006);
+		}, 60_000);
+
+		test("missing keys, wrong types and emptied sets", async () => {
+			await conn.send("DEL", "ps:none");
+			expect(await cmd("SPOP", "ps:none")).toBeNull();
+			expect(await cmd("SPOP", "ps:none", "3")).toEqual([]);
+			expect(await cmd("SRANDMEMBER", "ps:none")).toBeNull();
+			expect(await cmd("SRANDMEMBER", "ps:none", "-3")).toEqual([]);
+			expect(await cmd("ZRANDMEMBER", "ps:none")).toBeNull();
+			expect(await cmd("ZRANDMEMBER", "ps:none", "-3")).toEqual([]);
+			expect(await cmd("ZPOPMIN", "ps:none")).toEqual([]);
+			await conn.send("SET", "ps:str", "x");
+			for (const c of [["SPOP"], ["SRANDMEMBER", "-2"], ["ZRANDMEMBER", "2"], ["ZPOPMAX"]]) {
+				const reply = (await cmd(c[0], "ps:str", ...c.slice(1))) as { error: string };
+				expect(reply.error).toMatch(/^WRONGTYPE/);
+			}
+			// Popping the last members deletes the key, and says so.
+			await fill("set", "ps:small", 3);
+			await conn.send("CONFIG", "SET", "notify-keyspace-events", "Eg$s");
+			const sub = new Bun.RedisClient(redisUrl);
+			const heard: string[] = [];
+			await sub.subscribe([`__keyevent@${db}__:spop`, `__keyevent@${db}__:del`], (key: string, ch: string) =>
+				heard.push(`${ch.split(":")[1]} ${key}`),
+			);
+			expect(((await cmd("SPOP", "ps:small")) as string).length).toBeGreaterThan(0);
+			expect(((await cmd("SPOP", "ps:small", "5")) as string[]).length).toBe(2);
+			expect(await cmd("EXISTS", "ps:small")).toBe(0);
+			for (let t = 0; t < 20 && heard.length < 3; t++) await Bun.sleep(50);
+			await Bun.sleep(100);
+			sub.close();
+			await conn.send("CONFIG", "SET", "notify-keyspace-events", "");
+			expect(heard).toEqual(["spop ps:small", "spop ps:small", "del ps:small"]);
+		});
+
+		test("ZPOPMIN, ZPOPMAX and ranks on a large sorted set", async () => {
+			await fill("zset", "ps:z", N);
+			expect(await cmd("ZPOPMIN", "ps:z")).toEqual(["m0", "0"]);
+			expect(await cmd("ZPOPMAX", "ps:z", "2")).toEqual([
+				`m${N - 1}`,
+				String(N - 1),
+				`m${N - 2}`,
+				String(N - 2),
+			]);
+			expect(await cmd("ZPOPMIN", "ps:z", "2")).toEqual(["m1", "1", "m2", "2"]);
+			expect(await cmd("ZCARD", "ps:z")).toBe(N - 5);
+			// m3 .. m{N-3} are left.
+			expect(await cmd("ZRANGE", "ps:z", "-2", "-1")).toEqual([`m${N - 4}`, `m${N - 3}`]);
+			expect(await cmd("ZRANGE", "ps:z", "-2", "-1", "REV")).toEqual(["m4", "m3"]);
+			expect(await cmd("ZRANGE", "ps:z", "0", "1")).toEqual(["m3", "m4"]);
+			expect(await cmd("ZRANGE", "ps:z", "10000", "10001")).toEqual(["m10003", "m10004"]);
+			expect(await cmd("ZRANGE", "ps:z", "-1", "-2")).toEqual([]);
+			expect(await cmd("ZRANGE", "ps:z", String(-2 * N), String(-(N - 7)))).toEqual(["m3", "m4", "m5"]);
+			expect(await cmd("ZRANGE", "ps:z", "1", String(-(N - 8)))).toEqual(["m4", "m5", "m6"]);
+			expect(await cmd("ZRANK", "ps:z", "m10003")).toBe(10000);
+			const r = (await cmd("ZRANDMEMBER", "ps:z", "5", "WITHSCORES")) as string[];
+			expect(r.length).toBe(10);
+			for (let i = 0; i < 10; i += 2) expect(r[i]).toBe(`m${r[i + 1]}`);
+			expect(new Set(r.filter((_, i) => i % 2 === 0)).size).toBe(5);
+			expect(((await cmd("ZRANDMEMBER", "ps:z", "-7")) as string[]).length).toBe(7);
+		}, 60_000);
+
+		test("LPOP and RPOP on a large list", async () => {
+			await fill("list", "ps:l", N);
+			expect(await cmd("LPOP", "ps:l")).toBe("m0");
+			expect(await cmd("RPOP", "ps:l", "2")).toEqual([`m${N - 1}`, `m${N - 2}`]);
+			expect(await cmd("LLEN", "ps:l")).toBe(N - 3);
+		}, 60_000);
+
+		test("SRANDMEMBER and ZRANDMEMBER reach every member about equally", async () => {
+			await fill("set", "ps:u", 500);
+			const picks = (await cmd("SRANDMEMBER", "ps:u", "-50000")) as string[];
+			expect(picks.length).toBe(50_000);
+			const s = spread(picks, 500);
+			// 100 draws each on average. An exactly uniform draw has a spread of
+			// 0.1 from the sampling alone; the logged half's adds about 0.125.
+			expect(s.seen).toBe(500);
+			expect(s.min).toBeGreaterThan(30);
+			expect(s.max).toBeLessThan(250);
+			expect(s.cv).toBeLessThan(0.3);
+			await fill("zset", "ps:u", 500);
+			const z = spread((await cmd("ZRANDMEMBER", "ps:u", "-50000")) as string[], 500);
+			expect(z.seen).toBe(500);
+			expect(z.cv).toBeLessThan(0.3);
+		}, 60_000);
+
+		test("SPOP takes every member about equally", async () => {
+			// 300 members: past the 128 the logged half shuffles whole for one
+			// pop, so these are draws there.
+			await fill("set", "ps:u", 300);
+			// Twenty pops at a time, put back after, so each draws from 281 to 300.
+			const popped: string[] = [];
+			for (let round = 0; round < 300; round++) {
+				const replies = await Promise.all(
+					Array.from({ length: 20 }, () => conn.send("SPOP", "ps:u")),
+				);
+				const ms = replies.map((r) => decode(r) as string);
+				popped.push(...ms);
+				await conn.send("SADD", "ps:u", ...ms);
+			}
+			// 20 pops each on average.
+			const s = spread(popped, 300);
+			expect(s.seen).toBe(300);
+			expect(s.max).toBeLessThan(60);
+			expect(s.cv).toBeLessThan(0.45);
+		}, 60_000);
+	});
+}

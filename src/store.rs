@@ -1349,12 +1349,16 @@ pub(crate) fn set_order(mut members: Vec<Vec<u8>>, row: Option<Enc>) -> (Vec<Vec
 /// converts again. Every part reads the snapshot the statement started from,
 /// whichever CTE it follows.
 fn pre_cte(db: u8, table: &str, k: usize, cap: usize, counted_if: &str) -> String {
+    // Both reads of the key's rows order by the primary key, so a cached
+    // plan stays on it when another key fills the table (`sql::has_key`).
+    let live = crate::commands::sql::has_key(table, db, &format!("${k}"));
+    let order = crate::commands::sql::key_order(table);
     format!(
         "pre AS (SELECT e.enc, \
-                        EXISTS (SELECT 1 FROM redis.{table}_{db} WHERE key = ${k}) AS live, \
+                        {live} AS live, \
                         CASE WHEN e.enc IN (3, 4) OR NOT ({counted_if}) THEN NULL \
                              ELSE (SELECT count(*) FROM (SELECT 1 FROM redis.{table}_{db} \
-                                                          WHERE key = ${k} LIMIT ${cap}) c) \
+                                                          WHERE key = ${k} ORDER BY {order} LIMIT ${cap}) c) \
                         END AS n \
                  FROM (SELECT (SELECT encoding FROM redis.encoding_{db} WHERE key = ${k}) AS enc) e)"
     )
@@ -1660,11 +1664,12 @@ impl Store for SqlStore<'_, '_> {
              WHERE EXISTS (SELECT 1 FROM redis.kv_{db} t WHERE t.key = a.key \
                              AND (t.expires_at IS NULL OR t.expires_at > now())) \
                 OR (NOT EXISTS (SELECT 1 FROM redis.expiry_{db} e WHERE e.key = a.key AND e.expires_at <= now()) \
-                    AND (EXISTS (SELECT 1 FROM redis.hash_{db} t WHERE t.key = a.key) \
-                      OR EXISTS (SELECT 1 FROM redis.list_{db} t WHERE t.key = a.key) \
-                      OR EXISTS (SELECT 1 FROM redis.set_{db}  t WHERE t.key = a.key) \
-                      OR EXISTS (SELECT 1 FROM redis.zset_{db} t WHERE t.key = a.key) \
-                      OR EXISTS (SELECT 1 FROM redis.stream_{db} t WHERE t.key = a.key)))"
+                    AND ({hash} OR {list} OR {set} OR {zset} \
+                      OR EXISTS (SELECT 1 FROM redis.stream_{db} t WHERE t.key = a.key)))",
+            hash = crate::commands::sql::has_key("hash", db, "a.key"),
+            list = crate::commands::sql::has_key("list", db, "a.key"),
+            set = crate::commands::sql::has_key("set", db, "a.key"),
+            zset = crate::commands::sql::has_key("zset", db, "a.key"),
         );
         self.int("EXISTS", &sql, &[arr(keys).into()])
     }
@@ -3000,6 +3005,15 @@ impl Store for SqlStore<'_, '_> {
         if n <= 0 {
             return Ok(Vec::new());
         }
+        // A set past `shuffle_limit` gives up members drawn through (key,
+        // draw), O(n log size); a smaller one is shuffled whole below, which
+        // costs O(n) too at that size, and is where Redis's choices that
+        // depend on the size (taking the whole set, rebuilding what is left)
+        // all lie.
+        let (_, size) = self.sized("SPOP", "set", key, shuffle_limit(n).saturating_add(1))?;
+        if size as i64 > shuffle_limit(n) {
+            return self.spop_drawn(key, n as usize);
+        }
         let db = self.db;
         let l = Limits::current();
         // The size decides two things only: whether the pop takes the whole
@@ -3009,9 +3023,9 @@ impl Store for SqlStore<'_, '_> {
         let sql = format!(
             "WITH pre AS (SELECT (SELECT encoding FROM redis.encoding_{db} WHERE key = $1) AS enc, \
                                  (SELECT count(*) FROM (SELECT 1 FROM redis.set_{db} \
-                                                         WHERE key = $1 LIMIT $3) c) AS n), \
+                                                         WHERE key = $1 ORDER BY member LIMIT $3) c) AS n), \
                   picked AS (SELECT ctid FROM redis.set_{db} WHERE key = $1 ORDER BY random() LIMIT $2), \
-                  d AS (DELETE FROM redis.set_{db} t USING picked WHERE t.ctid = picked.ctid \
+                  d AS (DELETE FROM redis.set_{db} t WHERE t.ctid = ANY (ARRAY (SELECT ctid FROM picked)) \
                         RETURNING t.member, t.seq) \
              SELECT d.member, pre.enc, pre.n FROM d, pre ORDER BY d.seq"
         );
@@ -3086,18 +3100,36 @@ impl Store for SqlStore<'_, '_> {
     /// of it in its order, and a listpack gives its choice in its order.
     fn srandmember(&mut self, key: &[u8], n: i64) -> Out<Vec<Vec<u8>>> {
         let db = self.db;
-        // With a negative count Redis allows repeats: LATERAL re-evaluates
-        // random() per outer row, so each pick is independent.
+        // With a negative count Redis allows repeats: independent draws,
+        // O(log size) each.
         if n < 0 {
-            let sql = format!(
-                "WITH cnt AS (SELECT count(*)::int AS c FROM redis.set_{db} WHERE key = $1) \
-                 SELECT p.member FROM cnt, generate_series(1, $2::int) g, \
-                   LATERAL (SELECT member FROM redis.set_{db} WHERE key = $1 \
-                            OFFSET floor(random() * cnt.c)::int LIMIT 1) p \
-                 WHERE cnt.c > 0"
-            );
-            let count = n.unsigned_abs().min(i64::MAX as u64).cast_signed();
-            return self.column("SRANDMEMBER", &sql, &[key.into(), count.into()]);
+            let draws = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+            return Ok(self
+                .draws("SRANDMEMBER", "set", "member", key, draws)?
+                .filter_map(|r| r.get::<Vec<u8>>(1).ok().flatten())
+                .collect());
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // A set past `shuffle_limit` is drawn from, as Redis's case 4 does; a
+        // smaller one is shuffled whole, O(count) at that size.
+        let (row, size) = self.sized(
+            "SRANDMEMBER",
+            "set",
+            key,
+            shuffle_limit(n).saturating_add(1),
+        )?;
+        if size as i64 > shuffle_limit(n) {
+            let mut picks =
+                self.distinct_draws("SRANDMEMBER", "set", "member, seq", key, n as usize, |r| {
+                    Some((
+                        r.get::<Vec<u8>>(1).ok()??,
+                        r.get::<i64>(2).ok().flatten().unwrap_or(0),
+                    ))
+                })?;
+            picks.sort_by_key(|(_, seq)| *seq);
+            return Ok(set_order(picks.into_iter().map(|(m, _)| m).collect(), row).0);
         }
         let sql = format!(
             "SELECT member, (SELECT encoding FROM redis.encoding_{db} WHERE key = $1) \
@@ -3517,6 +3549,34 @@ impl Store for SqlStore<'_, '_> {
         rev: bool,
     ) -> Out<Vec<(Vec<u8>, f64)>> {
         let db = self.db;
+        // Both ends counted from the same end of the order need no count of
+        // the whole sorted set: an index scan from that end, past `start`
+        // entries. `-10 -1` reads ten entries from the top, not all of them.
+        if (start >= 0) == (stop >= 0) {
+            let from_back = start < 0;
+            let (skip, last) = if from_back {
+                (-(stop + 1), -(start + 1))
+            } else {
+                (start, stop)
+            };
+            if skip > last {
+                return Ok(Vec::new());
+            }
+            let order = if rev != from_back { "DESC" } else { "ASC" };
+            let sql = format!(
+                "SELECT member, score FROM redis.zset_{db} WHERE key = $1 \
+                 ORDER BY score {order}, member {order} OFFSET $2 LIMIT $3"
+            );
+            let mut rows = self.pairs(
+                "ZRANGE",
+                &sql,
+                &[key.into(), skip.into(), (last - skip + 1).into()],
+            )?;
+            if from_back {
+                rows.reverse();
+            }
+            return Ok(rows);
+        }
         let order = if rev { "DESC" } else { "ASC" };
         let sql = format!(
             "WITH cnt AS (SELECT count(*)::bigint AS n FROM redis.zset_{db} WHERE key = $1), \
@@ -3593,10 +3653,15 @@ impl Store for SqlStore<'_, '_> {
     fn zpop(&mut self, key: &[u8], n: i64, min: bool) -> Out<Vec<(Vec<u8>, f64)>> {
         let db = self.db;
         let order = if min { "ASC" } else { "DESC" };
+        // The rows to delete go in as an array of the locked rows' ctids, a
+        // TID scan, not a join: a cached generic plan cannot know how few
+        // `LIMIT $2` takes, and joined the CTE to the whole table by a hash
+        // over a seq scan. By member, the plan could pick the (key, score,
+        // member) index for `key = $1` and filter all of the key's entries.
         let sql = format!(
-            "WITH popped AS (SELECT key, member FROM redis.zset_{db} WHERE key = $1 \
+            "WITH popped AS (SELECT ctid FROM redis.zset_{db} WHERE key = $1 \
                              ORDER BY score {order}, member {order} LIMIT $2 FOR UPDATE SKIP LOCKED) \
-             DELETE FROM redis.zset_{db} z USING popped p WHERE z.key = p.key AND z.member = p.member \
+             DELETE FROM redis.zset_{db} z WHERE z.ctid = ANY (ARRAY (SELECT ctid FROM popped)) \
              RETURNING z.member, z.score"
         );
         let tbl = self
@@ -3624,15 +3689,52 @@ impl Store for SqlStore<'_, '_> {
 
     fn zrandmember(&mut self, key: &[u8], n: i64) -> Out<Vec<(Vec<u8>, f64)>> {
         let db = self.db;
-        let sql = if n < 0 {
-            format!(
-                "WITH cnt AS (SELECT count(*)::int AS c FROM redis.zset_{db} WHERE key = $1) \
-                 SELECT p.member, p.score FROM cnt, generate_series(1, $2::int) g, \
-                   LATERAL (SELECT member, score FROM redis.zset_{db} WHERE key = $1 \
-                            OFFSET floor(random() * cnt.c)::int LIMIT 1) p \
-                 WHERE cnt.c > 0"
-            )
-        } else if n > 1 {
+        let pair = |r: &pgrx::spi::SpiHeapTupleData<'_>| {
+            Some((
+                r.get::<Vec<u8>>(1).ok()??,
+                r.get::<f64>(2).ok().flatten().unwrap_or(0.0),
+            ))
+        };
+        // Repeats allowed: independent draws, O(log size) each.
+        if n < 0 {
+            let draws = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+            return Ok(self
+                .draws("ZRANDMEMBER", "zset", "member, score", key, draws)?
+                .filter_map(|r| pair(&r))
+                .collect());
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // As `srandmember`: drawn from a sorted set past `shuffle_limit`,
+        // shuffled whole below that.
+        let (row, size) = self.sized(
+            "ZRANDMEMBER",
+            "zset",
+            key,
+            shuffle_limit(n).saturating_add(1),
+        )?;
+        if size as i64 > shuffle_limit(n) {
+            let mut picks = self.distinct_draws(
+                "ZRANDMEMBER",
+                "zset",
+                "member, score",
+                key,
+                n as usize,
+                pair,
+            )?;
+            // A listpack gives its choice in its order; a skiplist's comes
+            // as drawn.
+            if n > 1 && row != Some(Enc::Skiplist) {
+                picks.sort_by(|a, b| {
+                    a.1.partial_cmp(&b.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+            return Ok(picks);
+        }
+        let sql = if n > 1 {
             // A count covering the sorted set returns all of it from the
             // highest score down, as Redis's iterator walks it; a listpack
             // gives its choice in its order; a skiplist's comes as drawn.
@@ -3737,10 +3839,12 @@ impl Store for SqlStore<'_, '_> {
         self.list_lock(key);
         let db = self.db;
         let order = if left { "ASC" } else { "DESC" };
+        // An array, not a join, as in `zpop`: a generic plan joined by hash
+        // over a seq scan of the whole table.
         let sql = format!(
-            "WITH d AS (SELECT key, pos FROM redis.list_{db} WHERE key = $1 \
+            "WITH d AS (SELECT pos FROM redis.list_{db} WHERE key = $1 \
                         ORDER BY pos {order} LIMIT $2) \
-             DELETE FROM redis.list_{db} t USING d WHERE t.key = d.key AND t.pos = d.pos \
+             DELETE FROM redis.list_{db} t WHERE t.key = $1 AND t.pos = ANY (ARRAY (SELECT pos FROM d)) \
              RETURNING t.value, t.pos"
         );
         let tbl = self
@@ -4066,12 +4170,185 @@ impl SqlStore<'_, '_> {
             .collect())
     }
 
+    /// A set's or sorted set's encoding row, and how many members it has,
+    /// counted no further than `cap`: O(`cap`), through the primary key.
+    fn sized(&mut self, cmd: &str, table: &str, key: &[u8], cap: i64) -> Out<(Option<Enc>, usize)> {
+        let db = self.db;
+        // `ORDER BY member` keeps a cached generic plan on the primary key;
+        // without it the plan may filter a seq scan of the whole table.
+        let sql = format!(
+            "SELECT (SELECT encoding FROM redis.encoding_{db} WHERE key = $1), \
+                    (SELECT count(*) FROM (SELECT 1 FROM redis.{table}_{db} WHERE key = $1 \
+                                           ORDER BY member LIMIT $2) c)"
+        );
+        let tbl = self
+            .client
+            .select_kept(&sql, &[key.into(), cap.into()])
+            .map_err(|e| failed(cmd, e))?;
+        let row = tbl.first();
+        let enc = row.get::<i16>(1).ok().flatten().and_then(Enc::from_code);
+        let n = row.get::<i64>(2).ok().flatten().unwrap_or(0).max(0) as usize;
+        Ok((enc, n))
+    }
+
+    /// `draws` independent random members of `key` in `redis.<table>_N`,
+    /// repeats allowed, as `cols`: each one O(log n), through (key, draw).
+    ///
+    /// A draw takes a uniform point in [0, 1), the [`DRAW_WINDOW`] members at
+    /// and after it in `draw` order, wrapping round to the start, and one of
+    /// those at random. A set of at most that many members is drawn from
+    /// exactly uniformly. In a larger one a member's chance is the mean of
+    /// the gaps in `draw` before the window's members that can reach it,
+    /// which averages out to 1/n with a spread of about an eighth
+    /// (docs/IMPLEMENTATION.md, "Pops and random members on the tables").
+    fn draws(
+        &mut self,
+        cmd: &str,
+        table: &str,
+        cols: &str,
+        key: &[u8],
+        draws: usize,
+    ) -> Out<SpiRows<'_>> {
+        let sql = format!(
+            "WITH d AS MATERIALIZED (SELECT random() AS x FROM generate_series(1, $2::int)) \
+             SELECT p.* FROM d, LATERAL {} p",
+            draw_window(table, self.db, cols)
+        );
+        let n = i32::try_from(draws).unwrap_or(i32::MAX);
+        self.client
+            .select_kept(&sql, &[key.into(), n.into()])
+            .map_err(|e| failed(cmd, e))
+    }
+
+    /// `k` distinct random members, as Redis's `SRANDMEMBER` takes them from
+    /// a set past [`shuffle_limit`]: independent draws, keeping the first of
+    /// each member, until there are `k`. The set is more than 64 times `k`,
+    /// so a draw rarely repeats an earlier one.
+    /// Fewer come back only if the set shrinks under it.
+    fn distinct_draws<T>(
+        &mut self,
+        cmd: &str,
+        table: &str,
+        cols: &str,
+        key: &[u8],
+        k: usize,
+        read: impl Fn(&pgrx::spi::SpiHeapTupleData<'_>) -> Option<(Vec<u8>, T)>,
+    ) -> Out<Vec<(Vec<u8>, T)>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(k);
+        for _ in 0..64 {
+            let need = k - out.len();
+            let got: Vec<_> = self
+                .draws(cmd, table, cols, key, need + need / 2 + 1)?
+                .filter_map(|r| read(&r))
+                .collect();
+            if got.is_empty() {
+                break;
+            }
+            for (m, v) in got {
+                if out.len() < k && seen.insert(m.clone()) {
+                    out.push((m, v));
+                }
+            }
+            if out.len() == k {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `SPOP` of `n` from a set past [`shuffle_limit`]: `n` distinct members
+    /// drawn and deleted, in `seq` order as the shuffle returns them. A
+    /// member another worker deleted first is drawn again, so the reply
+    /// holds `n` while the set has them.
+    fn spop_drawn(&mut self, key: &[u8], n: usize) -> Out<Vec<Vec<u8>>> {
+        // The draws, the first `$3` distinct rows in the order they were
+        // drawn, and their deletion, in one statement: the rows go by the
+        // ctid the draw read, a TID scan, under the snapshot that read it.
+        // By member, the plan could pick (key, draw) for `key = $1` and
+        // filter every row of the set.
+        let sql = format!(
+            "WITH d AS MATERIALIZED (SELECT g, random() AS x FROM generate_series(1, $2::int) g), \
+                  p AS (SELECT d.g, w.ctid FROM d, LATERAL {window} w), \
+                  firsts AS (SELECT ctid FROM p GROUP BY ctid ORDER BY min(g) LIMIT $3), \
+                  del AS (DELETE FROM redis.set_{db} t \
+                          WHERE t.ctid = ANY (ARRAY (SELECT ctid FROM firsts)) \
+                          RETURNING t.member, t.seq) \
+             SELECT member, seq FROM del",
+            window = draw_window("set", self.db, "ctid"),
+            db = self.db,
+        );
+        let mut popped: Vec<(Vec<u8>, i64)> = Vec::with_capacity(n);
+        // The set is more than 64 times `n`, so a draw rarely repeats an
+        // earlier one; another round covers a shortfall, and a member another
+        // worker took first.
+        for _ in 0..64 {
+            let need = n - popped.len();
+            let draws = i32::try_from(need + need / 2 + 1).unwrap_or(i32::MAX);
+            let want = i64::try_from(need).unwrap_or(i64::MAX);
+            let before = popped.len();
+            let tbl = self
+                .client
+                .update_kept(&sql, &[key.into(), draws.into(), want.into()])
+                .map_err(|e| failed("SPOP", e))?;
+            popped.extend(tbl.filter_map(|r| {
+                Some((
+                    r.get::<Vec<u8>>(1).ok()??,
+                    r.get::<i64>(2).ok().flatten().unwrap_or(0),
+                ))
+            }));
+            if popped.len() >= n || popped.len() == before {
+                break;
+            }
+        }
+        popped.sort_by_key(|(_, seq)| *seq);
+        Ok(popped.into_iter().map(|(m, _)| m).collect())
+    }
+
     /// The key and the bound values as parameters, after `lex_where`'s.
     fn lex_args(key: &[u8], extra: &[Vec<u8>]) -> Vec<DatumWithOid<'static>> {
         let mut args: Vec<DatumWithOid> = vec![key.to_vec().into()];
         args.extend(extra.iter().map(|a| DatumWithOid::from(a.clone())));
         args
     }
+}
+
+/// How many members a random draw on the tables chooses among
+/// ([`SqlStore::draws`]): a set this size or smaller is drawn from exactly
+/// uniformly, and in a larger one a member's chance spreads about
+/// `1/sqrt(DRAW_WINDOW)` either side of 1/n. Each one is a tuple read.
+const DRAW_WINDOW: usize = 64;
+
+type SpiRows<'c> = pgrx::spi::SpiTupleTable<'c>;
+
+/// The size up to which a set or sorted set is shuffled whole for `k`
+/// random members rather than drawn from: `ORDER BY random()` over it reads
+/// about as many rows as the `1.5k` draws of [`DRAW_WINDOW`] rows each would,
+/// and is exactly uniform. It is past `3k`, so every case of Redis's that
+/// depends on the size (the whole set, `SPOP`'s rebuild when it takes most of
+/// it, a listpack's order) is decided by the shuffle.
+fn shuffle_limit(k: i64) -> i64 {
+    (DRAW_WINDOW as i64).saturating_mul(k.saturating_add(1))
+}
+
+/// One draw from `key` (`$1`) in `redis.<table>_<db>`, at the point `d.x`
+/// of an enclosing query, as a parenthesised subquery giving `cols`: the
+/// [`DRAW_WINDOW`] rows at and after the point in `draw` order, wrapping
+/// round to the start, and one of them at random. The two halves of the
+/// window are an `Append` under one `LIMIT`, so the wrap-around half runs
+/// only when the first falls short.
+fn draw_window(table: &str, db: u8, cols: &str) -> String {
+    let w = DRAW_WINDOW;
+    format!(
+        "(SELECT {cols} FROM ( \
+           (SELECT {cols} FROM redis.{table}_{db} WHERE key = $1 AND draw >= d.x \
+            ORDER BY draw LIMIT {w}) \
+           UNION ALL \
+           (SELECT {cols} FROM redis.{table}_{db} WHERE key = $1 AND draw < d.x \
+            ORDER BY draw LIMIT {w}) \
+           LIMIT {w}) win \
+         ORDER BY random() LIMIT 1)"
+    )
 }
 
 /// Byte strings as a `bytea[]` parameter.

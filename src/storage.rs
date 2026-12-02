@@ -559,6 +559,34 @@ pub fn load(client: &mut SpiClient<'_>) {
     }
     // Which databases' tables hold a hash field with a deadline.
     crate::hfe::load(client);
+    warn_without_draw(client);
+}
+
+/// Tables created before random draws went through an index have no `draw`
+/// column, and SPOP, SRANDMEMBER and ZRANDMEMBER on them fail until it is
+/// added. Say so once, at start, rather than on every such command.
+fn warn_without_draw(client: &mut SpiClient<'_>) {
+    let has_column = client
+        .select(
+            "SELECT count(*) = 32 FROM pg_catalog.pg_attribute \
+             WHERE attrelid IN (SELECT c.oid FROM pg_catalog.pg_class c \
+                                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                                WHERE n.nspname = 'redis' AND c.relname ~ '^z?set_[0-9]+$') \
+               AND attname = 'draw' AND NOT attisdropped",
+            None,
+            &[],
+        )
+        .ok()
+        .and_then(|t| t.first().get::<bool>(1).ok().flatten())
+        .unwrap_or(true);
+    if !has_column {
+        pgrx::warning!(
+            "pg_redis: the redis.set_N and redis.zset_N tables have no draw column, so \
+             SPOP, SRANDMEMBER and ZRANDMEMBER on logged databases will fail. They were \
+             created by an older pg_redis: add it as docs/installation.md (Upgrading) \
+             describes."
+        );
+    }
 }
 
 /// The memory slots no database holds or is leaving.

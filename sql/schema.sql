@@ -136,43 +136,86 @@ CREATE         TABLE IF NOT EXISTS redis.list_15 (key BYTEA NOT NULL, pos BIGINT
 -- Sets. PRIMARY KEY (key, member) covers both the (key=?) scan path used by
 -- SMEMBERS/SCARD and the (key=?, member=?) membership test used by SISMEMBER,
 -- so no standalone key index is needed.
-CREATE         TABLE IF NOT EXISTS redis.set_0  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_1  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_2  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_3  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_4  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_5  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_6  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_7  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_8  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_9  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_10 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_11 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_12 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_13 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_14 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.set_15 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
+--
+-- `draw` is a uniform random number fixed when a member is added, and
+-- (key, draw) is what SPOP, SRANDMEMBER and ZRANDMEMBER pick through: a random
+-- point, then the members at and after it in `draw` order, in O(log n) rather
+-- than a sort of the whole set by random(). docs/IMPLEMENTATION.md, "Pops and
+-- random members on the tables", has the distribution this gives.
+CREATE         TABLE IF NOT EXISTS redis.set_0  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_1  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_2  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_3  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_4  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_5  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_6  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_7  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_8  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_9  (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_10 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_11 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_12 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_13 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_14 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.set_15 (key BYTEA NOT NULL, member BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+
+-- For tables an older build created without `draw`. Adding it rewrites each
+-- table once, since random() gives every existing row its own value.
+ALTER TABLE redis.set_0  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_1  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_2  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_3  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_4  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_5  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_6  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_7  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_8  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_9  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_10 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_11 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_12 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_13 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_14 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.set_15 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+
+CREATE INDEX IF NOT EXISTS set_0_key_draw  ON redis.set_0   (key, draw);
+CREATE INDEX IF NOT EXISTS set_1_key_draw  ON redis.set_1   (key, draw);
+CREATE INDEX IF NOT EXISTS set_2_key_draw  ON redis.set_2   (key, draw);
+CREATE INDEX IF NOT EXISTS set_3_key_draw  ON redis.set_3   (key, draw);
+CREATE INDEX IF NOT EXISTS set_4_key_draw  ON redis.set_4   (key, draw);
+CREATE INDEX IF NOT EXISTS set_5_key_draw  ON redis.set_5   (key, draw);
+CREATE INDEX IF NOT EXISTS set_6_key_draw  ON redis.set_6   (key, draw);
+CREATE INDEX IF NOT EXISTS set_7_key_draw  ON redis.set_7   (key, draw);
+CREATE INDEX IF NOT EXISTS set_8_key_draw  ON redis.set_8   (key, draw);
+CREATE INDEX IF NOT EXISTS set_9_key_draw  ON redis.set_9   (key, draw);
+CREATE INDEX IF NOT EXISTS set_10_key_draw ON redis.set_10  (key, draw);
+CREATE INDEX IF NOT EXISTS set_11_key_draw ON redis.set_11  (key, draw);
+CREATE INDEX IF NOT EXISTS set_12_key_draw ON redis.set_12  (key, draw);
+CREATE INDEX IF NOT EXISTS set_13_key_draw ON redis.set_13  (key, draw);
+CREATE INDEX IF NOT EXISTS set_14_key_draw ON redis.set_14  (key, draw);
+CREATE INDEX IF NOT EXISTS set_15_key_draw ON redis.set_15  (key, draw);
 
 -- Sorted sets. Scores are DOUBLE PRECISION to match Redis float64 semantics
 -- (native +Infinity/-Infinity handling). The composite index on
 -- (key, score, member) covers ZRANGE BYSCORE, ZRANGE BYLEX, ZRANK, ZCOUNT,
 -- and ZLEXCOUNT; the PK (key, member) covers ZSCORE/ZREM membership lookup.
-CREATE         TABLE IF NOT EXISTS redis.zset_0  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_1  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_2  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_3  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_4  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_5  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_6  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_7  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_8  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_9  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_10 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_11 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_12 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_13 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_14 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
-CREATE         TABLE IF NOT EXISTS redis.zset_15 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, PRIMARY KEY (key, member));
+-- (key, draw) serves ZRANDMEMBER, as it does a set's random members.
+CREATE         TABLE IF NOT EXISTS redis.zset_0  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_1  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_2  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_3  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_4  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_5  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_6  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_7  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_8  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_9  (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_10 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_11 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_12 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_13 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_14 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE         TABLE IF NOT EXISTS redis.zset_15 (key BYTEA NOT NULL, member BYTEA NOT NULL, score DOUBLE PRECISION NOT NULL, draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
 
 CREATE INDEX IF NOT EXISTS zset_0_key_score_member  ON redis.zset_0  (key, score, member);
 CREATE INDEX IF NOT EXISTS zset_1_key_score_member  ON redis.zset_1  (key, score, member);
@@ -190,6 +233,41 @@ CREATE INDEX IF NOT EXISTS zset_12_key_score_member ON redis.zset_12 (key, score
 CREATE INDEX IF NOT EXISTS zset_13_key_score_member ON redis.zset_13 (key, score, member);
 CREATE INDEX IF NOT EXISTS zset_14_key_score_member ON redis.zset_14 (key, score, member);
 CREATE INDEX IF NOT EXISTS zset_15_key_score_member ON redis.zset_15 (key, score, member);
+
+-- As for sets: `draw` for tables an older build created.
+ALTER TABLE redis.zset_0  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_1  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_2  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_3  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_4  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_5  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_6  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_7  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_8  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_9  ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_10 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_11 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_12 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_13 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_14 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+ALTER TABLE redis.zset_15 ADD COLUMN IF NOT EXISTS draw DOUBLE PRECISION NOT NULL DEFAULT random();
+
+CREATE INDEX IF NOT EXISTS zset_0_key_draw  ON redis.zset_0   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_1_key_draw  ON redis.zset_1   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_2_key_draw  ON redis.zset_2   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_3_key_draw  ON redis.zset_3   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_4_key_draw  ON redis.zset_4   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_5_key_draw  ON redis.zset_5   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_6_key_draw  ON redis.zset_6   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_7_key_draw  ON redis.zset_7   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_8_key_draw  ON redis.zset_8   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_9_key_draw  ON redis.zset_9   (key, draw);
+CREATE INDEX IF NOT EXISTS zset_10_key_draw ON redis.zset_10  (key, draw);
+CREATE INDEX IF NOT EXISTS zset_11_key_draw ON redis.zset_11  (key, draw);
+CREATE INDEX IF NOT EXISTS zset_12_key_draw ON redis.zset_12  (key, draw);
+CREATE INDEX IF NOT EXISTS zset_13_key_draw ON redis.zset_13  (key, draw);
+CREATE INDEX IF NOT EXISTS zset_14_key_draw ON redis.zset_14  (key, draw);
+CREATE INDEX IF NOT EXISTS zset_15_key_draw ON redis.zset_15  (key, draw);
 
 -- Streams. The whole stream — entries, consumer groups, pending lists — is one
 -- serialised value per key (see src/stream.rs), loaded and stored back by each

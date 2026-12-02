@@ -231,13 +231,17 @@ CREATE SCHEMA redis;
 -- Key-value (pattern repeats for db 0–15)
 CREATE TABLE redis.kv_0 (key BYTEA PRIMARY KEY, value BYTEA NOT NULL, expires_at TIMESTAMPTZ);
 
--- Hash and set (same pattern); `seq` is the order of insertion, and a hash
--- field's `expires_at` its own TTL (HEXPIRE), NULL for none
+-- Hash and set (same pattern); `seq` is the order of insertion, a hash
+-- field's `expires_at` its own TTL (HEXPIRE), NULL for none, and a set
+-- member's `draw` a random number for picking members (Pops and random
+-- members on the tables)
 CREATE TABLE redis.hash_0 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL,
                            seq BIGINT NOT NULL DEFAULT nextval('redis.seq'),
                            expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
 CREATE TABLE redis.set_0 (key BYTEA NOT NULL, member BYTEA NOT NULL,
-                          seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
+                          seq BIGINT NOT NULL DEFAULT nextval('redis.seq'),
+                          draw DOUBLE PRECISION NOT NULL DEFAULT random(), PRIMARY KEY (key, member));
+CREATE INDEX set_0_key_draw ON redis.set_0 (key, draw);  -- and zset_0's
 
 -- The encoding of a hash, set or sorted set whose contents no longer show it
 CREATE TABLE redis.encoding_0 (key BYTEA PRIMARY KEY, encoding SMALLINT NOT NULL);
@@ -337,6 +341,81 @@ plain hash and loads as a listpack, as it does after a Redis restart.
 Every `kv_*` table carries a partial index on `expires_at` for the SQL expiry
 sweep; a unit test asserts it exists on all sixteen.
 
+### Pops and random members on the tables
+
+Redis pops and draws in O(1) (`SPOP`, `SRANDMEMBER`, `ZRANDMEMBER`, `LPOP`,
+`RPOP`) or O(log n) (`ZPOPMIN`, `ZPOPMAX`, and the `BZPOP*` and `*MPOP` forms
+built on them), plus the count. The tables do the same through an index
+each, never a sort or a scan of the collection:
+
+| Command | How |
+|---|---|
+| `LPOP`, `RPOP` | The first or last `pos` through the primary key |
+| `ZPOPMIN`, `ZPOPMAX` | The first or last entries through `(key, score, member)` |
+| `ZRANGE` by rank | Both ends from the same end of the order (`0 9`, `-10 -1`): an index scan from that end, O(start + count). Ends of opposite signs count the set first, O(n) |
+| `SPOP`, `SRANDMEMBER`, `ZRANDMEMBER` | Draws through `(key, draw)`, below |
+
+The plans are cached, and a cached generic plan is made without the key or the
+count, from statistics that, when one key holds most of a table, say that any
+key matches almost every row. Three plans that followed from that made pops
+O(n) or worse, and are written so the index is the only cheap plan:
+
+- **Deleting what was chosen.** A pop deletes the rows it chose as an array
+  (`ctid = ANY (ARRAY (...))`, a TID scan; `pos` for a list), not by joining
+  them back to the table, which the generic plan did by a hash over a scan of
+  the whole table: 57 ms for a pop from a sorted set of a million members.
+  By member, a sorted set's delete could take the `(key, score, member)` index
+  and filter every entry of the key.
+- **The type check.** Whether a key is a list, set, hash or sorted set was
+  `EXISTS (SELECT 1 FROM t WHERE key = $1)`, planned as a seq scan that stops
+  at the first match. Asked about another key, it read the whole table: a
+  `ZPOPMIN` beside a set of a million members in the same database took 27 ms.
+  It is now a scalar subquery ordered by the primary key's second column
+  (`sql::has_key`), which `EXISTS` would have dropped, and so are the checks
+  the writes make before they write (`pre_cte`) and `EXISTS`.
+- **Counting.** The size checks count up to a limit with `ORDER BY member`, so
+  the plan stays on the primary key.
+
+**Random members.** Every row of `set_N` and `zset_N` carries `draw`, a uniform
+random number in [0, 1) fixed when the member is added, indexed with its key.
+A draw takes a fresh uniform point, reads the 64 members at and after it in
+`draw` order (wrapping round to the start), and returns one of those 64 at
+random: one index descent (two when it wraps) and at most 64 tuples, whatever
+the size.
+
+- **With a negative count** (repeats allowed), one draw per member returned.
+- **With a positive count `k`** (and without one, which is `k = 1`), the size
+  is counted no further than `64(k + 1) + 1`. A set of at most `64(k + 1)`
+  members is shuffled whole with `ORDER BY random()`: that reads about as many
+  rows as the draws would, so it is O(k) at that size, and it is exactly
+  uniform. Every case that depends on the size lies below that limit and is
+  decided as before: the whole set, `SPOP`'s rebuild when it takes most of the
+  set, a listpack's order. A larger set takes independent draws and keeps the
+  first of each member until it has `k`, as Redis's `SRANDMEMBER` case 4 does,
+  O(k log n). `SPOP` draws and deletes in one statement, by the `ctid` each
+  draw read, and draws again for any member another worker took first.
+
+**What distribution this gives.** A collection of at most 64 members is drawn
+from exactly uniformly, as is one of at most 128 for a single member: every
+draw reads all of it, or it is shuffled whole. In a larger one, member
+`j` is chosen when the point falls in one of the 64 gaps in `draw` that end at
+`j` and the 63 members before it, and then with chance 1/64, so its probability
+is the mean of those 64 gaps. Each gap averages 1/n, so every member's
+probability averages 1/n, and it varies from member to member with a relative
+spread of `1/sqrt(64)`, about 12%. Over 200,000 draws from 1,000 members
+the counts spread 13.8% around their mean, against 7% for an exactly uniform
+draw (the sampling alone), and ranged from 0.5 to 1.4 times it. No member is out of reach. A member's probability is
+fixed while it stays in the collection and re-drawn when it is added again, so
+`SPOP` followed by `SADD` gives the member a new one.
+
+Redis's own draws are not uniform either, and its documentation says not to
+rely on them being so. A hash table's random entry is a random non-empty
+bucket and then a random entry of its chain (`dictGetFairRandomKey` evens this
+out by sampling about 15 entries from neighbouring buckets), so a member
+sharing a bucket is less likely; a listpack or an intset is drawn uniformly.
+The memory half draws exactly uniformly from every encoding, from the dense
+entry array.
+
 ### SCAN cursors
 
 `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return one page per call and a cursor to
@@ -416,14 +495,53 @@ list) is an ordinary insert.
 
 | Type | Structure |
 |---|---|
-| Keyspace, hash, set | `dict::Dict`: entries in a dense `Vec`, found through a hashbrown `HashTable` of positions. Dense storage gives a random entry in O(1) (for `RANDOMKEY`, `SRANDMEMBER`, `SPOP` and eviction sampling), and removal swaps the last entry into the hole, except in a listpack-encoded hash or set, which keeps its order ([Order and encodings](#order-and-encodings)). Keys hash with SipHash under a per-postmaster random key, so a client cannot aim keys at one bucket. |
+| Keyspace, hash, set | `dict::Dict`: entries in a dense `Vec`, found through a hashbrown `HashTable` of positions. Dense storage gives a random entry in O(1) (for `RANDOMKEY`, `SRANDMEMBER`, `SPOP`, `HRANDFIELD`, `ZRANDMEMBER` and eviction sampling), and removal swaps the last entry into the hole, except in a listpack-encoded hash or set, which keeps its order ([Order and encodings](#order-and-encodings)). Keys hash with SipHash under a per-postmaster random key, so a client cannot aim keys at one bucket. |
 | List | `deque::Deque`: two stacks back to back, the head reversed. Pushes and pops at either end are O(1) amortised, indexing is O(1). |
-| Sorted set | `zset::ZSet`: a `Dict` from member to score beside the members in `(score, member)` order, kept as sorted blocks of up to 256. An insert moves at most one block; a rank or a score bound costs a walk over the blocks plus a binary search in one. |
+| Sorted set | `zset::ZSet`: a `Dict` from member to score beside the members in `(score, member)` order, kept as sorted blocks of up to 256, with a Fenwick tree of the blocks' lengths. A member or a score bound is a binary search over the blocks' last entries and then within one block, and a rank a descent of the tree, so `ZADD`, `ZREM`, `ZPOPMIN`, `ZPOPMAX`, `ZRANK` and a range by rank or score cost O(log n), as on Redis's skiplist. An insert or a removal moves at most one block. ([Pops and random members](#pops-and-random-members)) |
 
 Every collection is generic over its allocator (`allocator_api2`). The server
 gives them `shm::Shm` and the unit tests give them the ordinary heap, which is
 how the whole engine, down to full command lines through `store::run`, is
 tested without PostgreSQL.
+
+### Pops and random members
+
+A pop or a random draw costs what it costs in Redis whatever the
+collection's size:
+
+- **Random members** (`SPOP`, `SRANDMEMBER`, `ZRANDMEMBER`, `HRANDFIELD`)
+  are positions in the dense entry array, drawn with a partial Fisher-Yates
+  shuffle that keeps only the slots it moved, in a map: O(count). The shuffle
+  used to start from an array of every position, so one `SPOP` from a set of a
+  million members built and walked a million-entry array, 0.66 ms instead of
+  the 40 µs it costs on a set of a thousand. A count of a quarter of the
+  collection or more still uses the array, which is O(count) at that size.
+  Every member is equally likely, in every encoding.
+- **`ZPOPMIN` and `ZPOPMAX`** find the entry by binary search over the blocks
+  and remove it from its block; `ZRANGE -10 -1`, `ZRANK` and the score bounds
+  find their rank through the Fenwick tree. All three used to walk every
+  block, reading each one's last entry: one cache miss per block, 4,000 to
+  8,000 of them in a sorted set of a million members.
+- **`LPOP` and `RPOP`** were already O(1) on the deque.
+
+**Shared memory.** The Fenwick tree is one `usize` per block, kept beside the
+block in the block array, in the arena, so it is counted against
+`redis.maxmemory` like any other allocation. A block holds 128 to 256 entries
+once split, so the tree adds at most 8 bytes per 128 members, under 0.1 byte a
+member, beside the 80 bytes and two copies of its name a member costs in the
+dictionary and the order. It is not a `Vec` of its own in `ZSet`: a sorted set
+is the largest value a key can hold, so the keyspace entry of every key, a
+string's included, is as large as it is. A first version with its own `Vec`
+added 24 bytes to every key, and that was enough to move the e2e test of
+`allkeys-lru`: lowering `maxmemory` by a quarter of what 1,000 strings took
+evicted more of them, as the dictionary's entry array, which eviction does not
+shrink, was a larger share of it. A unit test pins `ZSet`'s size. A block's
+split or removal rebuilds the tree in place in O(blocks), once per 128 or more
+inserts or removals into that block, about as often as the block array itself
+shifts. `ZSet::insert` allocates everything it needs (the entry's bytes, room
+in the block and in the block array) before it changes anything, so an
+allocation that unwinds with `OutOfMemory` leaves the dictionary and the order
+agreeing.
 
 ### The arena
 
@@ -869,6 +987,40 @@ inverse of one round trip and the two columns measure different network paths.
 recv/s scales linearly, because one `PUBLISH` fans out to N ring buffers in parallel.
 Routing to a table roughly halves publisher throughput with no subscribers
 (10,833 → 5,577) and costs progressively less as subscribers are added.
+
+### Pops at scale
+
+`docker/bench/pops.exs` seeds a set, a sorted set and a list of 1,000, 100,000
+and 1,000,000 members on a memory database and a logged one, and times each
+pop or draw, pipelined 50 at a time, as microseconds per command. A pop is put
+back after it, so the size holds. On a cost that is Redis's, the three columns
+match; one that grows with them is O(n). Measured on a shared machine, so read
+the columns against each other, not as absolute figures. Before is `main` at
+`1eded54`, after is this change ([Pops and random members](#pops-and-random-members),
+[on the tables](#pops-and-random-members-on-the-tables)):
+
+| µs per command | memory before | memory after | logged before | logged after |
+|---|---|---|---|---|
+| `SPOP` | 41 / 81 / 661 | 45 / 46 / 57 | 306 / 7,632 / 73,272 | 306 / 374 / 449 |
+| `SRANDMEMBER` | 30 / 86 / 628 | 57 / 55 / 46 | 270 / 8,959 / 62,060 | 215 / 351 / 435 |
+| `SRANDMEMBER 10` | 48 / 86 / 576 | 43 / 59 / 45 | 236 / 6,703 / 63,068 | 480 / 656 / 1,104 |
+| `ZPOPMIN` | 34 / 43 / 59 | 39 / 37 / 39 | 364 / 4,876 / 43,083 | 234 / 187 / 290 |
+| `ZPOPMAX` | 40 / 43 / 72 | 37 / 404 / 19 | 307 / 4,872 / 43,093 | 206 / 186 / 264 |
+| `ZRANDMEMBER` | 41 / 84 / 504 | 39 / 43 / 33 | 463 / 6,642 / 61,842 | 227 / 419 / 497 |
+| `ZRANDMEMBER 10` | 35 / 111 / 577 | 62 / 60 / 29 | 395 / 15,168 / 159,520 | 428 / 645 / 1,048 |
+| `ZRANGE -10 -1` | 45 / 59 / 93 | 42 / 60 / 39 | 292 / 21,095 / 102,086 | 151 / 208 / 207 |
+| `LPOP` | 38 / 49 / 86 | 41 / 66 / 43 | 213 / 306 / 173 | 246 / 188 / 226 |
+| `SET` (calibration) | 33 / 47 / 42 | 51 / 62 / 39 | 149 / 154 / 151 | 157 / 149 / 193 |
+
+Each cell is 1,000 / 100,000 / 1,000,000 members. The memory half's figures
+are mostly the round trip; its one 404 is noise that did not repeat. The
+logged half's draws still grow about twofold over a thousandfold, which is the
+log n of the index and 64 random heap reads a draw that stop fitting in cache.
+`SRANDMEMBER 10` on a thousand members is slower than it was, as the draws read
+about as many rows as the old sort of the whole set did. The logged tables are
+`ANALYZE`d after seeding: a plan cached while a table held a thousand rows is
+kept until autovacuum's `ANALYZE` invalidates it, up to a minute after the table
+grows a hundredfold, and until then it may still scan the table.
 
 ### Where the ceiling is
 

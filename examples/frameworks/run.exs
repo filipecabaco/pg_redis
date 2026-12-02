@@ -40,6 +40,7 @@ defmodule Frameworks do
     dbs = (opts[:dbs] || "0,8") |> String.split(",") |> Enum.map(&String.to_integer/1)
     container = opts[:container] || find_container()
     net = "container:#{container}"
+    check_default_db(net, password)
 
     monitor = start_monitor(net, password)
 
@@ -91,6 +92,27 @@ defmodule Frameworks do
     case String.trim(out) do
       "" -> halt("pg_redis is not running: start it with `docker compose up -d --wait postgres`")
       id -> id |> String.split() |> hd()
+    end
+  end
+
+  # Most clients send no SELECT for database 0, Redis's default, so a run
+  # meant for db 0 lands on whatever the server starts a connection on. The
+  # compose stack starts them on 8 (`redis.default_db`) unless told otherwise.
+  defp check_default_db(net, password) do
+    {out, _} = cli(net, password, ["CLIENT", "INFO"])
+
+    case Regex.run(~r/\bdb=(\d+)/, out) do
+      [_, "0"] ->
+        :ok
+
+      [_, db] ->
+        halt(
+          "pg_redis starts connections on database #{db}, not 0, so a db 0 run would land there. " <>
+            "Start it with PG_REDIS_DEFAULT_DB=0 (e.g. `PG_REDIS_DEFAULT_DB=0 docker compose up -d --wait postgres`)."
+        )
+
+      nil ->
+        halt("could not read the connection's database from CLIENT INFO: #{out}")
     end
   end
 

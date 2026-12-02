@@ -133,7 +133,7 @@ run = [
 [tasks.frameworks]
 description = "Run Sidekiq, Celery, RQ, Rails, Django, Laravel, Spring and asynq against pg_redis, and record what they send"
 run = [
-  "docker compose up -d --build --wait postgres",
+  "PG_REDIS_DEFAULT_DB=0 docker compose up -d --build --wait postgres",
   "elixir examples/frameworks/run.exs --docs",
   "docker compose down -v",
 ]

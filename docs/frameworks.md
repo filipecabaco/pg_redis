@@ -28,11 +28,12 @@ of `CLIENT`, `DEBUG`), as in Redis.
 
 ## Run them
 
-pg_redis must be running; the apps join its container's network, so no port
+pg_redis must be running, starting connections on database 0 as Redis does
+(most clients send no `SELECT 0`); the apps join its container's network, so no port
 needs publishing:
 
 ```sh
-docker compose up -d --wait postgres
+PG_REDIS_DEFAULT_DB=0 docker compose up -d --wait postgres
 elixir examples/frameworks/run.exs                  # all of them
 elixir examples/frameworks/run.exs sidekiq celery   # some
 mise run frameworks                                 # all, with the stack

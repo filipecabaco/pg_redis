@@ -436,7 +436,10 @@ jobs:
           otp-version: "28"
           elixir-version: "1.18"
 
+      # Connections start on db 0, as in Redis: most clients send no SELECT 0.
       - name: Start pg_redis
+        env:
+          PG_REDIS_DEFAULT_DB: "0"
         run: docker compose up -d --no-build --wait postgres
 
       - name: Run ${{ matrix.framework }} on a memory and a logged database

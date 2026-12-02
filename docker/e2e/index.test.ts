@@ -2695,7 +2695,15 @@ for (const half of ["cache", "durable"]) {
 			expect((await raw.array("KEYS", "kn:*")).length).toBe(1);
 			await Bun.sleep(1600);
 			expect((await raw.array("KEYS", "kn:*")).length).toBe(0);
-			expect(integerReply(await raw.send("DBSIZE"))).toBe(0);
+			// DBSIZE counts a key until the expiry cycle removes it, as Redis's
+			// does. The cycle runs once a second, so on a busy runner the key
+			// can outlive the sleep by a turn: give it a few.
+			let size = integerReply(await raw.send("DBSIZE"));
+			for (let i = 0; size !== 0 && i < 40; i++) {
+				await Bun.sleep(100);
+				size = integerReply(await raw.send("DBSIZE"));
+			}
+			expect(size).toBe(0);
 		});
 
 		// The name is an inline prefix with the tail chained into the pool, so

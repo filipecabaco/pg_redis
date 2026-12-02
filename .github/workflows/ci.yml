@@ -396,6 +396,56 @@ jobs:
         if: failure()
         run: docker compose --profile showcases logs
 
+  # The frameworks teams run on Redis (examples/frameworks), unchanged, each on
+  # a memory and a logged database: Sidekiq, Celery, RQ, Rails, Django,
+  # Laravel, Spring and asynq. One leg each, so a failure names its framework
+  # and the slow images build side by side.
+  frameworks:
+    name: Framework (${{ matrix.framework }})
+    needs: [image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [sidekiq, celery, rq, rails, django, laravel, spring, asynq]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Restore Docker layers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
+
+      - name: Load postgres image from cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: pg_redis:latest
+          cache-from: type=local,src=/tmp/.buildx-cache
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "28"
+          elixir-version: "1.18"
+
+      - name: Start pg_redis
+        run: docker compose up -d --no-build --wait postgres
+
+      - name: Run ${{ matrix.framework }} on a memory and a logged database
+        run: elixir examples/frameworks/run.exs ${{ matrix.framework }}
+
+      - name: Print logs on failure
+        if: failure()
+        run: docker compose logs postgres
+
   # Every reply diffed against a real Redis, both halves, in one run. A gate on
   # *new* differences only: the ones already known are recorded in
   # docker/e2e/parity-baseline.json, so this fails when a change moves pg_redis

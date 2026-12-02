@@ -138,12 +138,13 @@ table rows. The snapshot of a `memory+snapshot` database is the exception.
 The views read every database's tables at once, with the database as the `db` column. Keys,
 fields, members and values are text, `NULL` where the bytes are not UTF-8, and the `*_bytes`
 columns hold them exactly. Only live keys are listed: one past its expiry is gone, as it is for
-Redis, even before the sweep deletes its rows.
+Redis, even before the sweep deletes its rows. The same goes for a hash field past its own TTL
+(`field_expires_at`).
 
 | View | Columns |
 |------|---------|
 | `redis.strings` | `db`, `key`, `value`, `key_bytes`, `value_bytes`, `expires_at` |
-| `redis.hashes` | `db`, `key`, `field`, `value`, `field_bytes`, `value_bytes`, `seq`, `key_bytes`, `expires_at` |
+| `redis.hashes` | `db`, `key`, `field`, `value`, `field_bytes`, `value_bytes`, `seq`, `key_bytes`, `expires_at`, `field_expires_at` |
 | `redis.lists` | `db`, `key`, `position`, `value`, `value_bytes`, `key_bytes`, `expires_at` |
 | `redis.sets` | `db`, `key`, `member`, `member_bytes`, `seq`, `key_bytes`, `expires_at` |
 | `redis.zsets` | `db`, `key`, `member`, `score`, `member_bytes`, `key_bytes`, `expires_at` |
@@ -154,8 +155,10 @@ Redis, even before the sweep deletes its rows.
 -- Strings in database 8
 SELECT key, value, expires_at FROM redis.strings WHERE db = 8;
 
--- A hash's fields, in the order HGETALL returns them
-SELECT field, value FROM redis.hashes WHERE db = 8 AND key = 'user:1' ORDER BY seq;
+-- A hash's fields, in the order HGETALL returns them, each with the TTL of
+-- its own HEXPIRE gave it
+SELECT field, value, field_expires_at FROM redis.hashes WHERE db = 8 AND key = 'user:1'
+ ORDER BY seq;
 
 -- A list, LRANGE 0 -1
 SELECT value FROM redis.lists WHERE db = 8 AND key = 'jobs' ORDER BY position;

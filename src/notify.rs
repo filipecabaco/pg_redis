@@ -129,6 +129,7 @@ pub fn before(cmd: &Command, db: u8, exists: &mut dyn FnMut(u8, &[u8]) -> bool) 
     let flags = flags();
     // Clear what an earlier command may have left, notifications off or on.
     take_raised();
+    crate::hfe::take_overwritten();
     if flags == 0 {
         return None;
     }
@@ -154,6 +155,7 @@ pub fn after(
     exists: &mut dyn FnMut(u8, &[u8]) -> bool,
 ) {
     let raised = take_raised();
+    let overwritten = crate::hfe::take_overwritten();
     let Some(b) = before else { return };
     if matches!(resp, Response::Error(_)) {
         return;
@@ -169,6 +171,11 @@ pub fn after(
         if !b.existed.is_empty() && !b.existed[i] && now[i] {
             emit(flags, NEW, "new", k, *d);
         }
+    }
+    // Fields past their deadline the command wrote over: `hexpired`, ahead
+    // of the write's own event, as Valkey's `expired_overwritten` raises it.
+    for key in &overwritten {
+        emit(flags, HASH, "hexpired", key, db);
     }
     // An expire whose deadline had already passed deleted the key: Redis
     // announces that as the `del` below, not as an `expire`.
@@ -370,6 +377,10 @@ fn command_events(cmd: &Command, db: u8, resp: &Response) -> Vec<(u32, &'static 
         Command::HDel { key, .. } if int(resp) > 0 => one(HASH, "hdel", key),
         Command::HIncrBy { key, .. } => one(HASH, "hincrby", key),
         Command::HIncrByFloat { key, .. } => one(HASH, "hincrbyfloat", key),
+        Command::HFieldTtl { op, key, .. } => match crate::hfe::event(*op, resp) {
+            Some(event) => one(HASH, event, key),
+            None => none(),
+        },
         // ── sorted sets ──
         Command::ZAdd {
             key, incr: true, ..

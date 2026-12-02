@@ -788,6 +788,7 @@ fn info_section(section: &str, conn: &Conn, data: &mut Data) -> String {
             lines.extend([
                 format!("rejected_connections:{}", stat(|c| &c.rejected_connections)),
                 format!("expired_keys:{}", stat(|c| &c.expired_keys)),
+                format!("expired_fields:{}", stat(|c| &c.expired_fields)),
                 format!("evicted_keys:{}", stat(|c| &c.evicted_keys)),
                 "evicted_clients:0".into(),
                 format!(

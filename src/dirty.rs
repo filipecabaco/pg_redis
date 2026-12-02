@@ -107,6 +107,7 @@ pub fn of(cmd: &Command, reply: &Response) -> u64 {
         Command::GetEx { expiry, .. } => one_if(found && !matches!(expiry, GetExExpiry::Keep)),
         Command::LMove { .. } => one_if(found),
         Command::MSet { pairs } => pairs.len() as u64,
+        Command::HFieldTtl { op, .. } => crate::hfe::dirty(*op, reply),
         Command::MSetNx { pairs } => pairs.len() as u64 * int(reply),
         Command::HSet { pairs, .. } | Command::HMSet { pairs, .. } => pairs.len() as u64,
         Command::LPush { values, .. } | Command::RPush { values, .. } => values.len() as u64,

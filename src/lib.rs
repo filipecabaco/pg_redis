@@ -18,6 +18,7 @@ pub(crate) mod evict;
 #[cfg(test)]
 mod fuzz;
 pub(crate) mod geo;
+pub(crate) mod hfe;
 pub(crate) mod hll;
 pub(crate) mod keystats;
 pub(crate) mod latency;
@@ -1602,7 +1603,16 @@ mod tests {
     /// other test.
     const ORDER_DB: u8 = 12;
 
+    /// The encoding thresholds are server-wide, and the tests run at once:
+    /// one that moves them holds this lock alone, the ones that read them
+    /// share it, each until its transaction ends.
+    const THRESHOLDS_LOCK: i64 = 0x7067_7264;
+
     fn clear_order_db() {
+        Spi::run(&format!(
+            "SELECT pg_advisory_xact_lock_shared({THRESHOLDS_LOCK})"
+        ))
+        .unwrap();
         for db in [ORDER_DB, ORDER_DB - 1] {
             for tbl in [
                 "kv", "hash", "list", "set", "zset", "stream", "expiry", "encoding",
@@ -1683,6 +1693,65 @@ mod tests {
         // A field named twice stays where it was first named.
         run_line("HSET n x 1 y 2 x 3");
         assert_eq!(order_bulks(run_line("HGETALL n")), ["x", "3", "y", "2"]);
+        clear_order_db();
+    }
+
+    /// Field TTLs on the tables: a hash keeps its encoding and its order
+    /// whatever its deadlines; a field past its deadline is hidden but
+    /// counted until the expiry cycle takes it; a time already past
+    /// deletes; DUMP carries them, as Valkey's `RDB_TYPE_HASH_2`.
+    #[pg_test]
+    fn hash_field_ttls_on_tables_keep_the_order_and_hide_past_fields() {
+        let ints = |r: crate::commands::Response| match r {
+            crate::commands::Response::IntegerArray(v) => v,
+            other => panic!("not an integer array: {other:?}"),
+        };
+        let int = |r: crate::commands::Response| match r {
+            crate::commands::Response::Integer(n) => n,
+            other => panic!("not an integer: {other:?}"),
+        };
+        clear_order_db();
+        run_line("HSET h c 1 a 2 b 3");
+        assert_eq!(ints(run_line("HTTL h FIELDS 2 a x")), [-1, -2]);
+        assert_eq!(ints(run_line("HEXPIRE h 100 FIELDS 2 b x")), [1, -2]);
+        assert_eq!(ints(run_line("HEXPIRE h 50 FIELDS 1 c")), [1]);
+        assert_eq!(order_encoding("h"), "listpack");
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["c", "a", "b"]);
+        assert_eq!(ints(run_line("HTTL h FIELDS 3 c b a")), [50, 100, -1]);
+        assert_eq!(ints(run_line("HEXPIRE h 10 NX FIELDS 2 b a")), [0, 1]);
+        assert_eq!(ints(run_line("HPERSIST h FIELDS 2 a a")), [1, -1]);
+        run_line("HSET h b 9");
+        assert_eq!(ints(run_line("HTTL h FIELDS 1 b")), [-1]);
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["c", "a", "b"]);
+        // DUMP writes the TTLs, RESTORE reads them back, in order.
+        assert_eq!(ints(run_line("HEXPIRE h 100 FIELDS 1 b")), [1]);
+        let crate::commands::Response::BulkString(payload) = run_line("DUMP h") else {
+            panic!("DUMP gave no payload");
+        };
+        assert_eq!(payload[0], 22);
+        run_order_argv(vec![
+            b"RESTORE".to_vec(),
+            b"copy".to_vec(),
+            b"0".to_vec(),
+            payload,
+        ]);
+        assert_eq!(order_bulks(run_line("HKEYS copy")), ["c", "a", "b"]);
+        assert_eq!(ints(run_line("HTTL copy FIELDS 2 b a")), [100, -1]);
+        assert_eq!(order_encoding("copy"), "listpack");
+        // A field past its deadline: hidden, counted, written over as new.
+        assert_eq!(ints(run_line("HPEXPIRE h 1 FIELDS 1 a")), [1]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["c", "b"]);
+        assert_eq!(int(run_line("HLEN h")), 3);
+        assert_eq!(int(run_line("HDEL h a")), 0);
+        assert_eq!(int(run_line("HSET h a 7")), 1);
+        assert_eq!(order_bulks(run_line("HKEYS h")), ["c", "a", "b"]);
+        // A time already past deletes; the last field takes the hash and
+        // its encoding row.
+        assert_eq!(ints(run_line("HPEXPIREAT h 1 FIELDS 2 a a")), [2, -2]);
+        assert_eq!(ints(run_line("HEXPIRE h 0 FIELDS 2 b c")), [2, 2]);
+        assert_eq!(int(run_line("EXISTS h")), 0);
+        assert_eq!(order_row(ORDER_DB, "h"), None);
         clear_order_db();
     }
 
@@ -1866,6 +1935,7 @@ mod tests {
 
     #[pg_test]
     fn config_set_moves_the_thresholds() {
+        Spi::run(&format!("SELECT pg_advisory_xact_lock({THRESHOLDS_LOCK})")).unwrap();
         clear_order_db();
         run_line("CONFIG SET hash-max-listpack-entries 2");
         run_line("HSET cs a 1 b 2");

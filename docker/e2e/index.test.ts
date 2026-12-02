@@ -765,9 +765,10 @@ describe("Server", () => {
 
 	// The number of rows in docs/command-coverage.md, which a unit test pins
 	// to the parser in both directions. A change here means a command was
-	// added or removed: update the page and this number together.
+	// added or removed: update the page and this number together. 237 of
+	// Redis 7.2's, and the nine hash-field TTL commands Valkey 9 has.
 	test("COMMAND COUNT reports the number of accepted commands", async () => {
-		expect(await client.send("COMMAND", ["COUNT"])).toBe(237);
+		expect(await client.send("COMMAND", ["COUNT"])).toBe(246);
 	});
 });
 
@@ -5577,6 +5578,527 @@ describe("memory+snapshot", () => {
 		expect(await rows(6)).toBe(0);
 		expect((await raw.bulk("GET", "snap:new"))?.toString()).toBe("v");
 		await raw.send("FLUSHDB");
+	});
+});
+
+// ───────────────────── Hash field TTLs: the HEXPIRE family ──────────────────
+//
+// Each field of a hash may have a TTL of its own. Newer than Redis 7.2, so
+// matched against Valkey 9.2.1: `parity.ts --valkey` diffs every reply, and
+// these check both halves for what a reply cannot show — the expiry cycle,
+// the events it raises, MOVE, SWAPDB, policy changes, snapshots, the views.
+describe("Hash field TTLs", () => {
+	const ints = async (...args: string[]) => decode(await raw.send(...args));
+	const str = async (...args: string[]) => (await raw.bulk(...args))?.toString() ?? null;
+	const fieldsOf = async (key: string) => (await raw.array("HKEYS", key)).map(String);
+	const err = async (...args: string[]) => errorReply(await raw.send(...args));
+	const stat = async (name: string): Promise<number> => {
+		const info = (await raw.bulk("INFO", "stats"))?.toString() ?? "";
+		return Number(info.match(new RegExp(`\\r\\n${name}:(\\d+)`))?.[1] ?? -1);
+	};
+	const within = <T>(p: Promise<T>, ms: number) =>
+		Promise.race([p, Bun.sleep(ms).then(() => null)]);
+	const movingFrom = async (db: number) => {
+		const [{ moving_from }] = await sql`SELECT moving_from FROM redis.policies() WHERE db = ${db}`;
+		return moving_from as string | null;
+	};
+	const settled = async (db: number) => {
+		for (let i = 0; i < 200 && (await movingFrom(db)) !== null; i++) await Bun.sleep(50);
+		return movingFrom(db);
+	};
+	/** The keyspace events on `db` for keys matching `pattern` heard while
+	 * `run` runs and until `enough` is satisfied or `ms` passes, each as
+	 * "key event". */
+	const listen = async (
+		db: number,
+		pattern: string,
+		run: () => Promise<void>,
+		enough: (heard: string[]) => boolean,
+		ms = 4000,
+	) => {
+		const sub = await new RawRedis().connect();
+		const heard: string[] = [];
+		try {
+			await sub.send("PSUBSCRIBE", `__keyspace@${db}__:${pattern}`);
+			await run();
+			const deadline = Date.now() + ms;
+			while (Date.now() < deadline && !enough(heard)) {
+				const m = await within(sub.next(), deadline - Date.now());
+				if (!m) break;
+				const d = decode(m) as Resp[];
+				heard.push(`${String(d[2]).split("__:")[1]} ${d[3]}`);
+			}
+		} finally {
+			sub.close();
+		}
+		return heard;
+	};
+
+	afterAll(async () => {
+		await raw.send("CONFIG", "SET", "notify-keyspace-events", "");
+		await raw.send("DEBUG", "SET-ACTIVE-EXPIRE", "1");
+		await raw.send("SELECT", "durable");
+	});
+
+	for (const half of HALVES) {
+		const db = half === "cache" ? 0 : 8;
+
+		test(`${half}: HEXPIRE and its kin answer field by field`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:h", "hfe:s");
+			// No hash: every field is missing.
+			expect(await ints("HEXPIRE", "hfe:h", "10", "FIELDS", "2", "a", "b")).toEqual([-2, -2]);
+			expect(await ints("HPERSIST", "hfe:h", "FIELDS", "1", "a")).toEqual([-2]);
+			await raw.send("HSET", "hfe:h", "c", "1", "a", "2", "b", "3");
+			expect(await ints("HTTL", "hfe:h", "FIELDS", "2", "a", "x")).toEqual([-1, -2]);
+			// A TTL leaves the listpack a listpack, and its order alone.
+			expect(await ints("HEXPIRE", "hfe:h", "100", "FIELDS", "2", "b", "x")).toEqual([1, -2]);
+			expect(await ints("HEXPIRE", "hfe:h", "50", "FIELDS", "1", "c")).toEqual([1]);
+			expect(await str("OBJECT", "ENCODING", "hfe:h")).toBe("listpack");
+			expect(await fieldsOf("hfe:h")).toEqual(["c", "a", "b"]);
+			expect(await ints("HTTL", "hfe:h", "FIELDS", "3", "c", "b", "a")).toEqual([50, 100, -1]);
+			const [pttl] = (await ints("HPTTL", "hfe:h", "FIELDS", "1", "b")) as number[];
+			expect(pttl).toBeGreaterThan(98_000);
+			expect(pttl).toBeLessThanOrEqual(100_000);
+			// Seconds are rounded to the nearest, as Valkey rounds them.
+			expect(await ints("HPEXPIREAT", "hfe:h", "4102444800499", "FIELDS", "1", "b")).toEqual([1]);
+			expect(await ints("HEXPIRETIME", "hfe:h", "FIELDS", "1", "b")).toEqual([4102444800]);
+			expect(await ints("HPEXPIREAT", "hfe:h", "4102444800500", "FIELDS", "1", "b")).toEqual([1]);
+			expect(await ints("HEXPIRETIME", "hfe:h", "FIELDS", "1", "b")).toEqual([4102444801]);
+			expect(await ints("HPEXPIRETIME", "hfe:h", "FIELDS", "1", "b")).toEqual([4102444800500]);
+			expect(await ints("HEXPIRE", "hfe:h", "100", "FIELDS", "1", "b")).toEqual([1]);
+			// NX, XX, GT, LT, and XX with GT or LT; no TTL counts as an
+			// infinite one.
+			expect(await ints("HEXPIRE", "hfe:h", "10", "NX", "FIELDS", "2", "b", "a")).toEqual([0, 1]);
+			expect(await ints("HPERSIST", "hfe:h", "FIELDS", "2", "a", "a")).toEqual([1, -1]);
+			expect(await ints("HEXPIRE", "hfe:h", "10", "XX", "FIELDS", "2", "b", "a")).toEqual([1, 0]);
+			expect(await ints("HEXPIRE", "hfe:h", "20", "GT", "FIELDS", "2", "b", "a")).toEqual([1, 0]);
+			expect(await ints("HEXPIRE", "hfe:h", "30", "lt", "FIELDS", "2", "b", "a")).toEqual([0, 1]);
+			expect(await ints("HEXPIRE", "hfe:h", "25", "XX", "LT", "FIELDS", "2", "b", "a")).toEqual([0, 1]);
+			expect(await ints("HEXPIRE", "hfe:h", "40", "GT", "XX", "FIELDS", "2", "b", "c")).toEqual([1, 0]);
+			expect(await ints("HTTL", "hfe:h", "FIELDS", "2", "b", "a")).toEqual([40, 25]);
+			// HPERSIST and a write clear a TTL; an increment keeps it. None
+			// moves the field.
+			expect(await ints("HPERSIST", "hfe:h", "FIELDS", "1", "b")).toEqual([1]);
+			expect(integerReply(await raw.send("HSET", "hfe:h", "c", "9"))).toBe(0);
+			expect(await ints("HTTL", "hfe:h", "FIELDS", "1", "c")).toEqual([-1]);
+			expect(integerReply(await raw.send("HINCRBY", "hfe:h", "a", "1"))).toBe(3);
+			expect(await str("HINCRBYFLOAT", "hfe:h", "a", "0.5")).toBe("3.5");
+			expect(await ints("HTTL", "hfe:h", "FIELDS", "1", "a")).toEqual([25]);
+			expect(await fieldsOf("hfe:h")).toEqual(["c", "a", "b"]);
+			// A time already past deletes the field; the last one, the hash.
+			expect(await ints("HPEXPIREAT", "hfe:h", "1", "FIELDS", "2", "a", "a")).toEqual([2, -2]);
+			expect(integerReply(await raw.send("HLEN", "hfe:h"))).toBe(2);
+			expect(await ints("HEXPIRE", "hfe:h", "0", "FIELDS", "2", "b", "c")).toEqual([2, 2]);
+			expect(integerReply(await raw.send("EXISTS", "hfe:h"))).toBe(0);
+		});
+
+		test(`${half}: the line is read as Valkey reads it, before the type`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:e", "hfe:s");
+			await raw.send("HSET", "hfe:e", "a", "1");
+			await raw.send("SET", "hfe:s", "v");
+			const numfields = "ERR numfields should be greater than 0 and match the provided number of fields";
+			for (const key of ["hfe:e", "hfe:s"]) {
+				expect(await err("HEXPIRE", key, "10", "FIELDS", "2", "a")).toBe(numfields);
+				expect(await err("HEXPIRE", key, "10", "FIELDS", "0", "a")).toBe(numfields);
+				expect(await err("HEXPIRE", key, "10", "FIELD", "1", "a")).toBe(numfields);
+				expect(await err("HEXPIRE", key, "10", "NX", "XX", "FIELDS", "1", "a")).toBe(
+					"ERR NX and XX, GT or LT options at the same time are not compatible",
+				);
+				expect(await err("HEXPIRE", key, "10", "GT", "LT", "FIELDS", "1", "a")).toBe(
+					"ERR GT and LT options at the same time are not compatible",
+				);
+				expect(await err("HEXPIRE", key, "10", "bogus", "FIELDS", "1", "a")).toBe(
+					"ERR Unsupported option bogus",
+				);
+				expect(await err("HEXPIRE", key, "-1", "FIELDS", "1", "a")).toBe(
+					"ERR invalid expire time in 'hexpire' command",
+				);
+				expect(await err("HEXPIRE", key, "9223372036854775807", "FIELDS", "1", "a")).toBe(
+					"ERR invalid expire time in 'hexpire' command",
+				);
+				expect(await err("HEXPIRE", key, "1.5", "FIELDS", "1", "a")).toBe(
+					"ERR value is not an integer or out of range",
+				);
+				expect(await err("HTTL", key, "FIELDS", "-1", "a")).toBe("ERR syntax error");
+				expect(await err("HTTL", key, "1", "a", "b")).toBe("ERR syntax error");
+				expect(await err("HPERSIST", key, "FIELDS", "2", "a")).toBe(numfields);
+				expect(await err("HPTTL", key, "FIELDS", "x", "a")).toBe(
+					"ERR value is not an integer or out of range",
+				);
+			}
+			// A sound line against another type.
+			for (const line of [
+				["HEXPIRE", "hfe:s", "10", "FIELDS", "1", "a"],
+				["HTTL", "hfe:s", "FIELDS", "1", "a"],
+				["HPERSIST", "hfe:s", "FIELDS", "1", "a"],
+			]) {
+				expect(await err(...line)).toStartWith("WRONGTYPE");
+			}
+			expect(await err("HEXPIRE", "hfe:e", "10", "FIELDS", "1")).toBe(
+				"ERR wrong number of arguments for 'hexpire' command",
+			);
+			// Queued in a transaction, a line at fault fails at EXEC alone.
+			expect((await raw.send("MULTI")).toString()).toBe("+OK\r\n");
+			expect((await raw.send("HEXPIRE", "hfe:e", "10", "FIELDS", "0", "a")).toString()).toBe("+QUEUED\r\n");
+			expect((await raw.send("HTTL", "hfe:e", "FIELDS", "1", "a")).toString()).toBe("+QUEUED\r\n");
+			const exec = decode(await raw.send("EXEC")) as Resp[];
+			expect(exec[1]).toEqual([-1]);
+			await raw.send("DEL", "hfe:e", "hfe:s");
+		});
+
+		test(`${half}: a field past its TTL is hidden but counted until it is reaped`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:l");
+			// Stop the expiry cycle, so nothing but a write removes it.
+			await raw.send("DEBUG", "SET-ACTIVE-EXPIRE", "0");
+			try {
+				await raw.send("HSET", "hfe:l", "a", "1", "b", "2", "c", "3");
+				expect(await ints("HPEXPIRE", "hfe:l", "1", "FIELDS", "2", "a", "b")).toEqual([1, 1]);
+				await Bun.sleep(30);
+				expect(await str("HGET", "hfe:l", "a")).toBeNull();
+				expect(decode(await raw.send("HMGET", "hfe:l", "a", "b", "c"))).toEqual([null, null, "3"]);
+				expect(decode(await raw.send("HGETALL", "hfe:l"))).toEqual(["c", "3"]);
+				expect(await fieldsOf("hfe:l")).toEqual(["c"]);
+				expect(decode(await raw.send("HVALS", "hfe:l"))).toEqual(["3"]);
+				expect(integerReply(await raw.send("HEXISTS", "hfe:l", "a"))).toBe(0);
+				expect(integerReply(await raw.send("HSTRLEN", "hfe:l", "b"))).toBe(0);
+				expect(scanReply(await raw.send("HSCAN", "hfe:l", "0")).items.map(String)).toEqual(["c", "3"]);
+				expect(decode(await raw.send("HRANDFIELD", "hfe:l", "-4"))).toEqual(["c", "c", "c", "c"]);
+				expect(await ints("HTTL", "hfe:l", "FIELDS", "2", "a", "c")).toEqual([-2, -1]);
+				expect(await ints("HPERSIST", "hfe:l", "FIELDS", "1", "a")).toEqual([-2]);
+				expect(integerReply(await raw.send("HDEL", "hfe:l", "a"))).toBe(0);
+				// Still there: counted, and keeping the hash.
+				expect(integerReply(await raw.send("HLEN", "hfe:l"))).toBe(3);
+				expect(await ints("HPEXPIRE", "hfe:l", "1", "FIELDS", "1", "c")).toEqual([1]);
+				await Bun.sleep(30);
+				expect(decode(await raw.send("HGETALL", "hfe:l"))).toEqual([]);
+				expect(integerReply(await raw.send("EXISTS", "hfe:l"))).toBe(1);
+				expect((await raw.send("TYPE", "hfe:l")).toString()).toBe("+hash\r\n");
+				// A write takes one as a new field, in its place, with no TTL.
+				expect(integerReply(await raw.send("HSETNX", "hfe:l", "a", "new"))).toBe(1);
+				expect(integerReply(await raw.send("HSET", "hfe:l", "b", "new"))).toBe(1);
+				expect(await ints("HTTL", "hfe:l", "FIELDS", "2", "a", "b")).toEqual([-1, -1]);
+				expect(await fieldsOf("hfe:l")).toEqual(["a", "b"]);
+				expect(integerReply(await raw.send("HLEN", "hfe:l"))).toBe(3);
+				// The cycle reaps the last one.
+				await raw.send("DEBUG", "SET-ACTIVE-EXPIRE", "1");
+				for (let i = 0; i < 40 && integerReply(await raw.send("HLEN", "hfe:l")) === 3; i++) {
+					await Bun.sleep(100);
+				}
+				expect(integerReply(await raw.send("HLEN", "hfe:l"))).toBe(2);
+			} finally {
+				await raw.send("DEBUG", "SET-ACTIVE-EXPIRE", "1");
+				await raw.send("DEL", "hfe:l");
+			}
+		});
+
+		test(`${half}: fields expire in the background, raising hexpired and del`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:bg", "hfe:bg2");
+			await raw.send("CONFIG", "SET", "notify-keyspace-events", "Kghx");
+			const before = await stat("expired_fields");
+			try {
+				const heard = await listen(
+					db,
+					"hfe:bg*",
+					async () => {
+						await raw.send("HSET", "hfe:bg", "a", "1", "b", "2");
+						await raw.send("HSET", "hfe:bg2", "x", "1");
+						await raw.send("HPEXPIRE", "hfe:bg", "100", "FIELDS", "1", "a");
+						await raw.send("HPEXPIRE", "hfe:bg2", "100", "FIELDS", "1", "x");
+					},
+					(h) => h.includes("hfe:bg2 del") && h.includes("hfe:bg hexpired"),
+				);
+				expect(heard).toContain("hfe:bg hexpire");
+				expect(heard).toContain("hfe:bg hexpired");
+				expect(heard).toContain("hfe:bg2 hexpired");
+				expect(heard).toContain("hfe:bg2 del");
+				expect(heard.indexOf("hfe:bg2 hexpired")).toBeLessThan(heard.indexOf("hfe:bg2 del"));
+				expect(await stat("expired_fields")).toBeGreaterThanOrEqual(before + 2);
+				if (half === "durable") {
+					const [{ n }] = await sql`SELECT count(*)::int AS n FROM redis.hash_8
+					                          WHERE key IN ('hfe:bg', 'hfe:bg2')`;
+					expect(n).toBe(1);
+				}
+				expect(integerReply(await raw.send("EXISTS", "hfe:bg2"))).toBe(0);
+				expect(await fieldsOf("hfe:bg")).toEqual(["b"]);
+				// The cycle's `hexpired` is an expired-class event: with only
+				// hash events on, it is not heard.
+				await raw.send("CONFIG", "SET", "notify-keyspace-events", "Kh");
+				const quiet = await listen(
+					db,
+					"hfe:bg",
+					async () => {
+						await raw.send("HPEXPIRE", "hfe:bg", "100", "FIELDS", "1", "b");
+					},
+					(h) => h.length > 1,
+					2500,
+				);
+				expect(quiet).toEqual(["hfe:bg hexpire"]);
+			} finally {
+				await raw.send("CONFIG", "SET", "notify-keyspace-events", "");
+				await raw.send("DEL", "hfe:bg", "hfe:bg2");
+			}
+		});
+
+		test(`${half}: the commands raise hexpire, hpersist and hexpired`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:ev");
+			await raw.send("CONFIG", "SET", "notify-keyspace-events", "Kgh");
+			await raw.send("DEBUG", "SET-ACTIVE-EXPIRE", "0");
+			try {
+				const heard = await listen(
+					db,
+					"hfe:ev",
+					async () => {
+						await raw.send("HSET", "hfe:ev", "a", "1", "b", "2", "c", "3");
+						await raw.send("HEXPIRE", "hfe:ev", "100", "FIELDS", "1", "a");
+						// Nothing set, nothing raised.
+						await raw.send("HEXPIRE", "hfe:ev", "100", "NX", "FIELDS", "1", "a");
+						await raw.send("HPERSIST", "hfe:ev", "FIELDS", "1", "a");
+						await raw.send("HPERSIST", "hfe:ev", "FIELDS", "1", "a");
+						await raw.send("HEXPIRE", "hfe:ev", "0", "FIELDS", "1", "a");
+						// A write over a field past its TTL: hexpired, then its own.
+						await raw.send("HPEXPIRE", "hfe:ev", "1", "FIELDS", "1", "b");
+						await Bun.sleep(30);
+						await raw.send("HSET", "hfe:ev", "b", "9");
+						await raw.send("HEXPIRE", "hfe:ev", "0", "FIELDS", "2", "b", "c");
+					},
+					(h) => h.length >= 9,
+				);
+				// The last field gone, the hash goes: `del` after `hexpired`.
+				expect(heard).toEqual([
+					"hfe:ev hset",
+					"hfe:ev hexpire",
+					"hfe:ev hpersist",
+					"hfe:ev hexpired",
+					"hfe:ev hexpire",
+					"hfe:ev hexpired",
+					"hfe:ev hset",
+					"hfe:ev hexpired",
+					"hfe:ev del",
+				]);
+			} finally {
+				await raw.send("DEBUG", "SET-ACTIVE-EXPIRE", "1");
+				await raw.send("CONFIG", "SET", "notify-keyspace-events", "");
+				await raw.send("DEL", "hfe:ev");
+			}
+		});
+
+		test(`${half}: TTLs travel with DUMP, RESTORE, COPY and RENAME`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:d", "hfe:d2", "hfe:c", "hfe:r", "hfe:big", "hfe:big2");
+			await raw.send("HSET", "hfe:d", "a", "1", "b", "2");
+			expect(await ints("HEXPIRE", "hfe:d", "100", "FIELDS", "1", "b")).toEqual([1]);
+			const payload = await raw.bulk("DUMP", "hfe:d");
+			expect(payload).not.toBeNull();
+			// Valkey's RDB_TYPE_HASH_2, stamped 80.
+			expect(payload?.[0]).toBe(22);
+			expect(payload?.readUInt16LE((payload?.length ?? 0) - 10)).toBe(80);
+			expect((await raw.send("RESTORE", "hfe:d2", "0", payload as Buffer)).toString()).toBe("+OK\r\n");
+			expect(await ints("HTTL", "hfe:d2", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			expect(await str("OBJECT", "ENCODING", "hfe:d2")).toBe("listpack");
+			expect(await fieldsOf("hfe:d2")).toEqual(["a", "b"]);
+			expect(integerReply(await raw.send("COPY", "hfe:d", "hfe:c"))).toBe(1);
+			expect(await ints("HTTL", "hfe:c", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			expect((await raw.send("RENAME", "hfe:d", "hfe:r")).toString()).toBe("+OK\r\n");
+			expect(await ints("HTTL", "hfe:r", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			expect(integerReply(await raw.send("EXISTS", "hfe:d"))).toBe(0);
+			// A hash table.
+			const fields = Array.from({ length: 600 }, (_, i) => [`f${i}`, "v"]).flat();
+			await raw.send("HSET", "hfe:big", ...fields);
+			expect(await ints("HPEXPIRE", "hfe:big", "100000", "FIELDS", "2", "f3", "f9")).toEqual([1, 1]);
+			expect(await str("OBJECT", "ENCODING", "hfe:big")).toBe("hashtable");
+			const big = await raw.bulk("DUMP", "hfe:big");
+			await raw.send("RESTORE", "hfe:big2", "0", big as Buffer);
+			expect(await str("OBJECT", "ENCODING", "hfe:big2")).toBe("hashtable");
+			const [t3, t9, t5] = (await ints("HPTTL", "hfe:big2", "FIELDS", "3", "f3", "f9", "f5")) as number[];
+			expect(t3).toBeGreaterThan(95_000);
+			expect(t9).toBeGreaterThan(95_000);
+			expect(t5).toBe(-1);
+			expect(integerReply(await raw.send("HLEN", "hfe:big2"))).toBe(600);
+			await raw.send("DEL", "hfe:d2", "hfe:c", "hfe:r", "hfe:big", "hfe:big2");
+		});
+
+		// Writers and expirers on the same fields at once, from connections
+		// spread across the workers: no error, and once every TTL has passed
+		// and the cycle has run, nothing with one is left.
+		test(`${half}: HSET racing HEXPIRE leaves no expired field behind`, async () => {
+			await raw.send("SELECT", half);
+			await raw.send("DEL", "hfe:race");
+			const conns = await Promise.all(Array.from({ length: 8 }, () => new RawRedis().connect()));
+			const errors: string[] = [];
+			try {
+				for (const c of conns) await c.send("SELECT", half);
+				await Promise.all(
+					conns.map(async (c, i) => {
+						for (let r = 0; r < 40; r++) {
+							const f = `f${(i * 7 + r) % 16}`;
+							const reply =
+								i % 2 === 0
+									? await c.send("HSET", "hfe:race", f, `v${i}:${r}`)
+									: await c.send(
+											"HPEXPIRE",
+											"hfe:race",
+											String(1 + (r % 3) * 20),
+											"FIELDS",
+											"2",
+											f,
+											`f${r % 16}`,
+										);
+							const e = errorReply(reply);
+							if (e) errors.push(e);
+						}
+					}),
+				);
+			} finally {
+				for (const c of conns) c.close();
+			}
+			expect(errors).toEqual([]);
+			// Every TTL set was at most 41 ms; the cycle runs once a second.
+			await Bun.sleep(2500);
+			const all = decode(await raw.send("HGETALL", "hfe:race")) as string[];
+			const fields = all.filter((_, i) => i % 2 === 0);
+			expect(integerReply(await raw.send("HLEN", "hfe:race"))).toBe(fields.length);
+			if (fields.length > 0) {
+				expect(await ints("HTTL", "hfe:race", "FIELDS", String(fields.length), ...fields)).toEqual(
+					fields.map(() => -1),
+				);
+			}
+			await raw.send("DEL", "hfe:race");
+		});
+	}
+
+	test("MOVE and SWAPDB carry field TTLs across the halves", async () => {
+		const memDb = "4";
+		const logDb = "11";
+		const other = "12";
+		for (const d of [memDb, logDb, other]) {
+			await raw.send("SELECT", d);
+			await raw.send("FLUSHDB");
+		}
+		try {
+			await raw.send("SELECT", memDb);
+			await raw.send("HSET", "hfe:m", "a", "1", "b", "2");
+			expect(await ints("HEXPIRE", "hfe:m", "100", "FIELDS", "1", "b")).toEqual([1]);
+			expect(integerReply(await raw.send("MOVE", "hfe:m", logDb))).toBe(1);
+			await raw.send("SELECT", logDb);
+			expect(await ints("HTTL", "hfe:m", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			expect(await str("OBJECT", "ENCODING", "hfe:m")).toBe("listpack");
+			expect(await fieldsOf("hfe:m")).toEqual(["a", "b"]);
+			expect(integerReply(await raw.send("MOVE", "hfe:m", memDb))).toBe(1);
+			await raw.send("SELECT", memDb);
+			expect(await ints("HTTL", "hfe:m", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			// Memory and tables swap key by key.
+			expect((await raw.send("SWAPDB", memDb, logDb)).toString()).toBe("+OK\r\n");
+			await raw.send("SELECT", logDb);
+			expect(await ints("HTTL", "hfe:m", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			// Two databases in tables swap their tables, and the field still
+			// expires in the one it lands in.
+			expect((await raw.send("SWAPDB", logDb, other)).toString()).toBe("+OK\r\n");
+			await raw.send("SELECT", other);
+			expect(await ints("HTTL", "hfe:m", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+			expect(await ints("HPEXPIRE", "hfe:m", "50", "FIELDS", "1", "b")).toEqual([1]);
+			await Bun.sleep(100);
+			expect(await fieldsOf("hfe:m")).toEqual(["a"]);
+		} finally {
+			for (const d of [memDb, logDb, other]) {
+				await raw.send("SELECT", d);
+				await raw.send("FLUSHDB");
+			}
+			await raw.send("SELECT", "durable");
+		}
+	});
+
+	test("a policy change carries field TTLs both ways", async () => {
+		await raw.send("SELECT", "3");
+		await raw.send("FLUSHDB");
+		try {
+			await raw.send("HSET", "hfe:p", "a", "1", "b", "2", "c", "3");
+			expect(await ints("HEXPIRE", "hfe:p", "100", "FIELDS", "2", "c", "a")).toEqual([1, 1]);
+			await sql`SELECT redis.set_policy(3, 'logged')`;
+			expect(await settled(3)).toBeNull();
+			const rows = await sql`SELECT field, field_expires_at FROM redis.hashes
+			                       WHERE db = 3 AND key = 'hfe:p' ORDER BY field`;
+			expect(rows.map((r: { field: string }) => r.field)).toEqual(["a", "b", "c"]);
+			expect(rows[0].field_expires_at).not.toBeNull();
+			expect(rows[1].field_expires_at).toBeNull();
+			const ttls = async () =>
+				((await ints("HTTL", "hfe:p", "FIELDS", "3", "a", "b", "c")) as number[]).map((t) =>
+					t > 90 ? "ttl" : t,
+				);
+			expect(await ttls()).toEqual(["ttl", -1, "ttl"]);
+			expect(await fieldsOf("hfe:p")).toEqual(["a", "b", "c"]);
+			await sql`SELECT redis.set_policy(3, 'memory')`;
+			expect(await settled(3)).toBeNull();
+			expect(await ttls()).toEqual(["ttl", -1, "ttl"]);
+			expect(await fieldsOf("hfe:p")).toEqual(["a", "b", "c"]);
+		} finally {
+			await settled(3);
+			await sql`SELECT redis.set_policy(3, 'memory')`;
+			await settled(3);
+			await sql`DELETE FROM redis.db_policy WHERE db = 3`;
+			await raw.send("FLUSHDB");
+			await raw.send("SELECT", "durable");
+		}
+	});
+
+	test("a snapshot keeps field TTLs", async () => {
+		await raw.send("SELECT", "6");
+		await raw.send("FLUSHDB");
+		try {
+			await raw.send("HSET", "hfe:snap", "a", "1", "b", "2");
+			expect(await ints("HEXPIRE", "hfe:snap", "100", "FIELDS", "1", "b")).toEqual([1]);
+			await sql`SELECT redis.set_policy(6, 'memory+snapshot')`;
+			expect((await raw.send("SAVE")).toString()).toBe("+OK\r\n");
+			const [{ payload }] = await sql`SELECT payload FROM redis.snapshot WHERE db = 6 AND key = 'hfe:snap'`;
+			await raw.send("RESTORE", "hfe:snap2", "0", Buffer.from(payload));
+			expect(await ints("HTTL", "hfe:snap2", "FIELDS", "2", "a", "b")).toEqual([-1, 100]);
+		} finally {
+			await sql`SELECT redis.set_policy(6, 'memory')`;
+			await sql`DELETE FROM redis.db_policy WHERE db = 6`;
+			await raw.send("FLUSHDB");
+			await raw.send("SELECT", "durable");
+		}
+	});
+
+	test("the views show a field's TTL and hide a field past it", async () => {
+		await raw.send("SELECT", "durable");
+		await raw.send("DEL", "hfe:v");
+		await raw.send("HSET", "hfe:v", "a", "1", "b", "2");
+		await raw.send("HPEXPIRE", "hfe:v", "100000", "FIELDS", "1", "a");
+		const view = () =>
+			sql`SELECT field, field_expires_at FROM redis.hashes WHERE db = 8 AND key = 'hfe:v' ORDER BY field`;
+		const rows = await view();
+		expect(rows.length).toBe(2);
+		expect(new Date(rows[0].field_expires_at).getTime()).toBeGreaterThan(Date.now() + 90_000);
+		expect(rows[1].field_expires_at).toBeNull();
+		await raw.send("HPEXPIRE", "hfe:v", "50", "FIELDS", "1", "a");
+		await Bun.sleep(100);
+		expect((await view()).map((r: { field: string }) => r.field)).toEqual(["b"]);
+		const [{ value }] = await sql`SELECT value FROM redis.keys WHERE db = 8 AND key = 'hfe:v'`;
+		expect(value).toEqual({ b: "2" });
+		await raw.send("DEL", "hfe:v");
+	});
+
+	test("COMMAND describes the nine as Valkey 9.2.1 does", async () => {
+		const info = decode(await raw.send("COMMAND", "INFO", "hexpire", "httl", "hpersist")) as Resp[][];
+		expect(info.map((c) => [c[0], c[1]])).toEqual([
+			["hexpire", -6],
+			["httl", -5],
+			["hpersist", -5],
+		]);
+		expect(info[0][2]).toEqual(["write", "fast"]);
+		expect(info[1][2]).toEqual(["readonly", "fast"]);
+		expect(info[2][2]).toEqual(["write", "fast"]);
+		expect(decode(await raw.send("COMMAND", "GETKEYS", "HEXPIRE", "k", "10", "FIELDS", "1", "f"))).toEqual([
+			"k",
+		]);
+		const docs = JSON.stringify(decode(await raw.send("COMMAND", "DOCS", "hpexpireat")));
+		expect(docs).toContain("9.0.0");
+		expect(docs).toContain("FIELDS");
 	});
 });
 

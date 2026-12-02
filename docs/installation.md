@@ -155,6 +155,30 @@ names (`postgres` unless you changed it):
 CREATE EXTENSION pg_redis;
 ```
 
+## Upgrading
+
+pg_redis has no versioned upgrade scripts yet: `CREATE EXTENSION` builds the
+tables a build needs, and a newer build over tables an older one created can
+find a column missing. The worker names it in the server log when it starts.
+The hash-field TTLs (`HEXPIRE`) added `redis.hash_N.expires_at`; to add it to
+an existing install in place, keeping its data, run as a superuser in the
+`redis.database`:
+
+```sql
+DO $$
+BEGIN
+  FOR n IN 0..15 LOOP
+    EXECUTE format('ALTER TABLE redis.hash_%s ADD COLUMN IF NOT EXISTS expires_at timestamptz', n);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS hash_%s_expires_idx ON redis.hash_%s (expires_at) '
+                   'WHERE expires_at IS NOT NULL', n, n);
+  END LOOP;
+END
+$$;
+```
+
+Then recreate the views, which read the new column: run the `sql/views.sql`
+of the new build, as `psql -f`, and restart PostgreSQL.
+
 ## Verify workers are running
 
 ```sql

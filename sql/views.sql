@@ -59,53 +59,69 @@ SELECT 15 AS db, redis.text(t.key) AS key, redis.text(t.value) AS value, t.key A
   FROM redis.kv_15 t WHERE t.expires_at IS NULL OR t.expires_at > now();
 
 CREATE OR REPLACE VIEW redis.hashes AS
-SELECT 0 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 0 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_0 t LEFT JOIN redis.expiry_0 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 1 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 1 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_1 t LEFT JOIN redis.expiry_1 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 2 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 2 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_2 t LEFT JOIN redis.expiry_2 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 3 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 3 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_3 t LEFT JOIN redis.expiry_3 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 4 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 4 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_4 t LEFT JOIN redis.expiry_4 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 5 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 5 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_5 t LEFT JOIN redis.expiry_5 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 6 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 6 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_6 t LEFT JOIN redis.expiry_6 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 7 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 7 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_7 t LEFT JOIN redis.expiry_7 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 8 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 8 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_8 t LEFT JOIN redis.expiry_8 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 9 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 9 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_9 t LEFT JOIN redis.expiry_9 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 10 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 10 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_10 t LEFT JOIN redis.expiry_10 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 11 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 11 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_11 t LEFT JOIN redis.expiry_11 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 12 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 12 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_12 t LEFT JOIN redis.expiry_12 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 13 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 13 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_13 t LEFT JOIN redis.expiry_13 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 14 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
+SELECT 14 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
   FROM redis.hash_14 t LEFT JOIN redis.expiry_14 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now())
 UNION ALL
-SELECT 15 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at
-  FROM redis.hash_15 t LEFT JOIN redis.expiry_15 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now());
+SELECT 15 AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, t.expires_at AS field_expires_at
+  FROM redis.hash_15 t LEFT JOIN redis.expiry_15 e ON e.key = t.key WHERE (e.expires_at IS NULL OR e.expires_at > now())
+   AND (t.expires_at IS NULL OR t.expires_at > now());
 
 CREATE OR REPLACE VIEW redis.lists AS
 SELECT 0 AS db, redis.text(l.key) AS key, l.position, redis.text(l.value) AS value, l.value AS value_bytes, l.key AS key_bytes, l.expires_at

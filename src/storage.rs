@@ -557,6 +557,8 @@ pub fn load(client: &mut SpiClient<'_>) {
             .map(|p| (p, row.get::<i16>(5).ok().flatten().map(|s| s as usize)));
         store(db as u8, policy, slot, from);
     }
+    // Which databases' tables hold a hash field with a deadline.
+    crate::hfe::load(client);
 }
 
 /// The memory slots no database holds or is leaving.

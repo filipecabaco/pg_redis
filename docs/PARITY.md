@@ -7,6 +7,9 @@
     [differences list on the home page](index.md#differences). Current
     numbers: pg_redis accepts 237 of Redis 7.2's 242 commands, and none of the
     2,464 replies the parity harness compares differ from x86-64 Redis 7.2.
+    It also accepts the nine hash-field TTL commands
+    ([Beyond 7.2](#beyond-72-hash-field-ttls)), which are newer than 7.2 and
+    behave as Valkey 9.2.1's do.
 
 What is left between pg_redis and Redis, why the headline number does not say
 so, and what has to be decided before the next block of work starts.
@@ -109,6 +112,39 @@ differential harness can do, and neither is a flaw in this one:
 The gate is worth keeping and can be trusted for what it covers. It does not
 measure coverage, and this page exists because nothing else did.
 
+
+## Beyond 7.2: hash-field TTLs
+
+`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`,
+`HEXPIRETIME`, `HPEXPIRETIME` and `HPERSIST` are newer than Redis 7.2, and
+Redis releases after 7.2 are not BSD-licensed, so they are neither a source
+nor a reference here. The reference for them is Valkey 9.2.1, the
+BSD-licensed fork, which has the same nine commands. They are implemented on
+both halves to its behaviour: the line read whole, in its order, before the
+key's type is looked at; `NX`, `XX`, `GT`, `LT`, and `XX` with `GT` or `LT`;
+the per-field replies, seconds rounded to the nearest; a field past its TTL
+hidden from every read but counted by `HLEN` until the expiry cycle removes
+it, and taken as a new field by a write; the `hexpire`, `hexpired` and
+`hpersist` events, `hexpired` an `h` event from a command and an `x` event
+from the cycle; `expired_fields`; no `denyoom`; a TTL that changes neither
+encoding nor order; and Valkey's `RDB_TYPE_HASH_2` payloads. Their `COMMAND`
+entries come from Valkey 9.2.1's command files, which
+`scripts/gen_redis_tables.exs` reads from a Valkey tree fetched at that tag.
+
+Known differences from Valkey 9.2.1, by design:
+
+- **The expiry cycle runs once a second**, where Valkey's runs ten times a
+  second, so a field past its TTL is hidden for longer before it is removed.
+  What a client sees in that window is the same.
+- **INFO keyspace has no `keys_with_volatile_items`**, the count of hashes
+  with field TTLs Valkey adds to each database's line: it would change the
+  line Redis 7.2 prints for every database. `INFO stats` has
+  `expired_fields`, but not `expired_keys_with_volatile_items_stale_perc`.
+- **`DUMP` stamps a hash with field TTLs 80**, the first Valkey version with
+  `RDB_TYPE_HASH_2`, where Valkey 9.2.1 stamps 81, so Valkey 9.0 restores it
+  too; every other payload is stamped 11, as Redis 7.2 stamps it.
+- **On the tables a deadline past the year 294247 is kept as that year**,
+  `timestamptz`'s range; in memory it is kept as given.
 
 ## Tier 1 — commands we have that behave differently
 

@@ -55,22 +55,62 @@ CREATE INDEX IF NOT EXISTS kv_15_expires_idx ON redis.kv_15 (expires_at) WHERE e
 -- one field or member: a second index on `key` alone would only be written.
 CREATE SEQUENCE IF NOT EXISTS redis.seq;
 
-CREATE         TABLE IF NOT EXISTS redis.hash_0  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_1  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_2  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_3  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_4  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_5  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_6  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_7  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_8  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_9  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_10 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_11 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_12 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_13 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_14 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
-CREATE         TABLE IF NOT EXISTS redis.hash_15 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_0  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_1  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_2  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_3  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_4  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_5  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_6  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_7  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_8  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_9  (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_10 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_11 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_12 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_13 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_14 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+CREATE         TABLE IF NOT EXISTS redis.hash_15 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL, seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
+
+-- A hash field's own deadline (the HEXPIRE family), NULL for none, which is
+-- nearly every field. The ALTERs bring tables created before the column
+-- existed up to date when this script is run over them; on a fresh install
+-- they do nothing. The partial indexes hold only the fields that have a
+-- deadline, for the expiry cycle that removes the due ones. A deadline
+-- leaves a field's `seq`, and so its place, as it was.
+ALTER TABLE redis.hash_0  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_1  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_2  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_3  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_4  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_5  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_6  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_7  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_8  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_9  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_10 ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_11 ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_12 ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_13 ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_14 ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE redis.hash_15 ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS hash_0_expires_idx  ON redis.hash_0  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_1_expires_idx  ON redis.hash_1  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_2_expires_idx  ON redis.hash_2  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_3_expires_idx  ON redis.hash_3  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_4_expires_idx  ON redis.hash_4  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_5_expires_idx  ON redis.hash_5  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_6_expires_idx  ON redis.hash_6  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_7_expires_idx  ON redis.hash_7  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_8_expires_idx  ON redis.hash_8  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_9_expires_idx  ON redis.hash_9  (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_10_expires_idx ON redis.hash_10 (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_11_expires_idx ON redis.hash_11 (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_12_expires_idx ON redis.hash_12 (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_13_expires_idx ON redis.hash_13 (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_14_expires_idx ON redis.hash_14 (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS hash_15_expires_idx ON redis.hash_15 (expires_at) WHERE expires_at IS NOT NULL;
 
 -- Lists. `pos` is a signed BIGINT with gaps so LPUSH can decrement below
 -- the current minimum and RPUSH can increment above the current maximum

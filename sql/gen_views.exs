@@ -26,11 +26,15 @@ collection = fn table, cols ->
   end)
 end
 
+# A field has a deadline of its own too (HEXPIRE), and one past it is gone as well.
 hashes =
-  collection.(
-    "hash",
-    "redis.text(t.field) AS field, redis.text(t.value) AS value, t.field AS field_bytes, t.value AS value_bytes, t.seq"
-  )
+  union.(fn n ->
+    "SELECT #{n} AS db, redis.text(t.key) AS key, redis.text(t.field) AS field, redis.text(t.value) AS value, " <>
+      "t.field AS field_bytes, t.value AS value_bytes, t.seq, t.key AS key_bytes, e.expires_at, " <>
+      "t.expires_at AS field_expires_at\n" <>
+      "  FROM redis.hash_#{n} t LEFT JOIN redis.expiry_#{n} e ON e.key = t.key WHERE #{live}\n" <>
+      "   AND (t.expires_at IS NULL OR t.expires_at > now())"
+  end)
 
 # A list's position is numbered in a subquery, so the `db` column stays outside the window
 # and a filter on it still drops the other databases' branches.

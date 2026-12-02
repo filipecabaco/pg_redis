@@ -122,7 +122,7 @@ The limits that apply only to databases in memory are described once, in
 
 | Command | Notes |
 |---------|-------|
-| `EXPIRE` | Applies to a key of any type; `NX`, `XX`, `GT` and `LT` on all four. Per-field TTLs (`HEXPIRE`) are not implemented |
+| `EXPIRE` | Applies to a key of any type; `NX`, `XX`, `GT` and `LT` on all four. A hash's fields have TTLs of their own: [`HEXPIRE`](#hashes) and its kin |
 | `PEXPIRE` |  |
 | `EXPIREAT` |  |
 | `PEXPIREAT` |  |
@@ -152,6 +152,25 @@ The limits that apply only to databases in memory are described once, in
 | `HINCRBYFLOAT` |  |
 | `HRANDFIELD` | A negative count repeats; WITHVALUES interleaves |
 | `HSCAN` | Incremental, as `SCAN` is; `COUNT` and `MATCH` honoured |
+| `HEXPIRE` | Valkey 9. A TTL per field: `NX`, `XX`, `GT`, `LT`, `XX` with `GT` or `LT`, `FIELDS numfields`; replies `-2`, `0`, `1`, or `2` when the time has already passed and the field is deleted |
+| `HPEXPIRE` |  |
+| `HEXPIREAT` |  |
+| `HPEXPIREAT` |  |
+| `HTTL` | Valkey 9. `-2` for no such field, `-1` for no TTL; seconds rounded to the nearest |
+| `HPTTL` |  |
+| `HEXPIRETIME` |  |
+| `HPEXPIRETIME` |  |
+| `HPERSIST` | Valkey 9. `1` removed, `-1` no TTL, `-2` no such field |
+
+The field-TTL commands are newer than Redis 7.2, and behave as Valkey 9.2.1's
+do. A field past its TTL is hidden from every read but still counted by
+`HLEN` until the once-a-second expiry cycle removes it, raising `hexpired`
+(and `del` for an emptied hash) and counting in INFO's `expired_fields`; a
+write naming it takes it as a new field. `HSET`, `HSETNX` and `HMSET` clear a
+field's TTL, `HINCRBY` and `HINCRBYFLOAT` keep it. A TTL changes neither a
+hash's encoding nor its order. `DUMP` (Valkey's `RDB_TYPE_HASH_2`),
+`RESTORE`, `COPY`, `RENAME`, `MOVE`, `SWAPDB`, snapshots and policy changes
+carry the TTLs. See [Hashes](commands.md#hashes).
 
 ## Lists
 
@@ -360,9 +379,10 @@ per row above. The five it does not accept are `PSYNC`, `REPLCONF`,
 `RESTORE-ASKING`, `SYNC` and `SENTINEL`: replication and cluster-migration
 internals, and Redis Sentinel. All of them are out of scope.
 
-Commands added after 7.2 are outside that count. Of those, the per-field hash
-TTLs of Redis 7.4 (`HEXPIRE`, `HPEXPIRE`, `HTTL`, `HPTTL`, `HPERSIST`) are not
-implemented either.
+Commands added after 7.2 are outside that count. The nine per-field hash TTL
+commands are implemented, as Valkey 9.2.1 has them, and are the nine rows
+past the 237 (see [Hashes](#hashes)). The hash commands Valkey 9 built on
+them, `HGETDEL`, `HGETEX` and `HSETEX`, are not.
 
 A test asserts that the parser rejects every command named here except
 `RESTORE-ASKING`, which it skips, so this paragraph cannot go stale unnoticed. It did once, naming as absent two commands that had

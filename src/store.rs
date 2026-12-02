@@ -73,6 +73,17 @@ pub enum LSet {
     OutOfRange,
 }
 
+/// A hash field's deadline as `HTTL` and its kin read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldTtl {
+    /// No such field.
+    Missing,
+    /// The field has no deadline.
+    Persistent,
+    /// Its deadline, ms since the epoch.
+    At(i64),
+}
+
 /// `ZADD`'s conditions.
 #[derive(Clone, Copy)]
 pub struct ZaddOpts {
@@ -169,6 +180,23 @@ pub trait Store {
     fn hset(&mut self, key: &[u8], pairs: &[(Vec<u8>, Vec<u8>)], named: usize) -> Out<i64>;
     fn hsetnx(&mut self, key: &[u8], field: &[u8], value: &[u8]) -> Out<bool>;
     fn hdel(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<i64>;
+    /// `HEXPIRE` and its kin, the deadline resolved to ms since the epoch:
+    /// each named field in turn, as `hashTypeSetEx` takes them, with its
+    /// reply (`hfe::SET`, `NOT_MET`, `DELETED` for a deadline already past,
+    /// `NO_FIELD` for one missing or past its deadline). `None` when no hash
+    /// is there.
+    fn hexpire(
+        &mut self,
+        key: &[u8],
+        fields: &[Vec<u8>],
+        at_ms: i64,
+        cond: ExpireCond,
+    ) -> Out<Option<Vec<i64>>>;
+    /// Each named field's deadline; `None` when no hash is there.
+    fn httl(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<FieldTtl>>>;
+    /// Clear each named field's deadline, in turn: `hfe::PERSISTED`,
+    /// `NO_TTL` or `NO_FIELD`. `None` when no hash is there.
+    fn hpersist(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<i64>>>;
     fn hincrby(&mut self, key: &[u8], field: &[u8], delta: i64) -> Out<Num<i64>>;
     /// The new value as Redis spells it.
     fn hincrbyfloat(&mut self, key: &[u8], field: &[u8], delta: LongDouble) -> Out<Num<String>>;
@@ -525,6 +553,7 @@ pub fn run(cmd: &Command, store: &mut dyn Store) -> Option<Response> {
             count,
             withvalues,
         } => hrandfield(store, key, *count, *withvalues),
+        Command::HFieldTtl { op, key, args } => crate::hfe::run(store, *op, key, args),
 
         Command::SAdd { key, members } => store.sadd(key, members).map(Response::Integer),
         Command::SRem { key, members } => store.srem(key, members).map(Response::Integer),
@@ -1402,7 +1431,59 @@ impl crate::memdb::encoding::SetView for SqlSet {
     }
 }
 
+/// A hash's encoding row, and the deadline of each named field it holds:
+/// ms since the epoch, `None` for none.
+type FieldDeadlines = (Option<Enc>, std::collections::HashMap<Vec<u8>, Option<i64>>);
+
 impl SqlStore<'_, '_> {
+    /// The hash at `key`, for the field-TTL commands: its encoding row and
+    /// the named fields' deadlines, those rows locked when `lock`. `None`
+    /// when no hash is there. A field past its deadline is not among them:
+    /// to these commands it is not there.
+    fn field_deadlines(
+        &mut self,
+        cmd: &str,
+        key: &[u8],
+        fields: &[Vec<u8>],
+        lock: bool,
+    ) -> Out<Option<FieldDeadlines>> {
+        let db = self.db;
+        let head = format!(
+            "SELECT (SELECT encoding FROM redis.encoding_{db} WHERE key = $1), \
+                    EXISTS (SELECT 1 FROM redis.hash_{db} WHERE key = $1)"
+        );
+        let tbl = self
+            .client
+            .select_kept(&head, &[key.into()])
+            .map_err(|e| failed(cmd, e))?;
+        let row = tbl.first();
+        if !row.get::<bool>(2).ok().flatten().unwrap_or(false) {
+            return Ok(None);
+        }
+        let enc = row.get::<i16>(1).ok().flatten().and_then(Enc::from_code);
+        let sql = format!(
+            "SELECT field, {ms} FROM redis.hash_{db} \
+             WHERE key = $1 AND field = ANY($2::bytea[]) AND {visible}{lock}",
+            ms = crate::hfe::MS,
+            visible = crate::hfe::VISIBLE,
+            lock = if lock { " FOR UPDATE" } else { "" },
+        );
+        let args: [DatumWithOid; 2] = [key.into(), arr(fields).into()];
+        let tbl = if lock {
+            self.client.update_kept(&sql, &args)
+        } else {
+            self.client.select_kept(&sql, &args)
+        }
+        .map_err(|e| failed(cmd, e))?;
+        let held = tbl
+            .filter_map(|r| {
+                let f = r.get::<Vec<u8>>(1).ok()??;
+                Some((f, r.get::<i64>(2).ok().flatten()))
+            })
+            .collect();
+        Ok(Some((enc, held)))
+    }
+
     /// Write the encoding row a key in `enc` needs, if it is not the row
     /// `pre` found.
     fn sync_enc(
@@ -2149,8 +2230,10 @@ impl Store for SqlStore<'_, '_> {
 
     fn hmget(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Vec<Option<Vec<u8>>>> {
         let sql = format!(
-            "SELECT field, value FROM redis.hash_{} WHERE key = $1 AND field = ANY($2::bytea[])",
-            self.db
+            "SELECT field, value FROM redis.hash_{} WHERE key = $1 AND field = ANY($2::bytea[]) \
+               AND {}",
+            self.db,
+            crate::hfe::VISIBLE
         );
         let arg: Vec<Option<Vec<u8>>> = fields.iter().cloned().map(Some).collect();
         let found: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
@@ -2181,22 +2264,27 @@ impl Store for SqlStore<'_, '_> {
         let db = self.db;
         let l = Limits::current();
         let whole = format!(
-            "SELECT field, value FROM redis.hash_{db} WHERE key = $1 \
+            "SELECT field, CASE WHEN {} THEN value END FROM redis.hash_{db} WHERE key = $1 \
                AND NOT EXISTS (SELECT 1 FROM redis.encoding_{db} WHERE key = $1 AND encoding = 3) \
-             ORDER BY seq LIMIT $2"
+             ORDER BY seq LIMIT $2",
+            crate::hfe::VISIBLE
         );
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = self
-            .rows("HSCAN", &whole, &[key.into(), cap(l.hash_entries).into()])?
-            .into_iter()
-            .filter_map(|(f, v)| Some((f, v?)))
-            .collect();
+        // A field past its deadline comes back without its value, and is
+        // left out once the page is cut: it counts toward the shape, as it
+        // does toward HLEN, but no reader sees it.
+        let rows = self.rows("HSCAN", &whole, &[key.into(), cap(l.hash_entries).into()])?;
         let packed = !rows.is_empty()
             && rows.len() <= l.hash_entries
             && rows
                 .iter()
-                .all(|(f, v)| f.len().max(v.len()) <= l.hash_value);
+                .all(|(f, v)| f.len().max(v.as_ref().map_or(0, Vec::len)) <= l.hash_value);
         if packed {
-            return Ok((0, rows));
+            return Ok((
+                0,
+                rows.into_iter()
+                    .filter_map(|(f, v)| Some((f, v?)))
+                    .collect(),
+            ));
         }
         let scope = crate::cursor::scope(db, KeyKind::Hash as u8, key);
         crate::cursor::step(
@@ -2207,15 +2295,20 @@ impl Store for SqlStore<'_, '_> {
             token_random(),
             |range, limit| {
                 let (from, upto) = range_args(range);
-                let sql = collection_page_sql(db, "hash", "field, value", "field", range);
+                let cols = format!("field, CASE WHEN {} THEN value END", crate::hfe::VISIBLE);
+                let sql = collection_page_sql(db, "hash", &cols, "field", range);
                 let args = [key.into(), from.into(), limit.into(), upto.into()];
-                Ok(self
-                    .rows("HSCAN", &sql, &args)?
-                    .into_iter()
-                    .filter_map(|(f, v)| Some((f, v?)))
-                    .collect())
+                self.rows("HSCAN", &sql, &args)
             },
         )
+        .map(|(next, rows)| {
+            (
+                next,
+                rows.into_iter()
+                    .filter_map(|(f, v)| Some((f, v?)))
+                    .collect(),
+            )
+        })
     }
 
     fn hkeys(&mut self, key: &[u8]) -> Out<Vec<Vec<u8>>> {
@@ -2248,22 +2341,29 @@ impl Store for SqlStore<'_, '_> {
     }
 
     /// A new field takes the next `seq`; an updated one keeps its own, which
-    /// is where a listpack keeps it.
+    /// is where a listpack keeps it. Writing a field clears its deadline. A
+    /// field past it is written over in its place and counted as new, as
+    /// Valkey's `hashTypeSet` takes it.
     fn hset(&mut self, key: &[u8], pairs: &[(Vec<u8>, Vec<u8>)], named: usize) -> Out<i64> {
         let db = self.db;
         let l = Limits::current();
-        // `xmax = 0` marks a row this statement inserted rather than updated,
-        // which is the count Redis returns.
+        // `xmax = 0` marks a row this statement inserted rather than updated;
+        // `past` the fields it found past their deadline, which it reads as
+        // they were before it wrote.
         let sql = format!(
-            "WITH ins AS ( \
+            "WITH past AS (SELECT field FROM redis.hash_{db} \
+                           WHERE key = $1 AND field = ANY($2::bytea[]) AND NOT {visible}), \
+                  ins AS ( \
                  INSERT INTO redis.hash_{db} (key, field, value) \
                  SELECT $1, f, v FROM unnest($2::bytea[], $3::bytea[]) WITH ORDINALITY AS t(f, v, i) \
                  ORDER BY i \
-                 ON CONFLICT (key, field) DO UPDATE SET value = EXCLUDED.value \
+                 ON CONFLICT (key, field) DO UPDATE SET value = EXCLUDED.value, expires_at = NULL \
                  RETURNING (xmax = 0) AS added \
              ), {} \
-             SELECT count(*) FILTER (WHERE added)::bigint, {PRE_COLS} FROM ins",
-            pre_cte(db, "hash", 1, 4, "EXISTS (SELECT 1 FROM ins WHERE added)")
+             SELECT count(*) FILTER (WHERE added)::bigint, {PRE_COLS}, \
+                    (SELECT count(*) FROM past)::bigint FROM ins",
+            pre_cte(db, "hash", 1, 4, "EXISTS (SELECT 1 FROM ins WHERE added)"),
+            visible = crate::hfe::VISIBLE,
         );
         let fields: Vec<Option<Vec<u8>>> = pairs.iter().map(|(f, _)| Some(f.clone())).collect();
         let vals: Vec<Option<Vec<u8>>> = pairs.iter().map(|(_, v)| Some(v.clone())).collect();
@@ -2282,6 +2382,7 @@ impl Store for SqlStore<'_, '_> {
         let row = tbl.first();
         let added = row.get::<i64>(1).ok().flatten().unwrap_or(0);
         let pre = pre_at!(row, 2);
+        let past = row.get::<i64>(5).ok().flatten().unwrap_or(0);
         let lens = pairs.iter().flat_map(|(f, v)| [f.len(), v.len()]);
         let mut enc = pre.enc(Enc::Listpack).unwrap_or(Enc::Listpack);
         enc = encoding::hash_presize(enc, named, lens, &l);
@@ -2289,7 +2390,8 @@ impl Store for SqlStore<'_, '_> {
             enc = encoding::hash_grown(enc, pre.len() + added as usize, &l);
         }
         self.sync_enc("HSET", key, &pre, KeyKind::Hash, enc, false)?;
-        Ok(added)
+        crate::hfe::overwrote(key, past.max(0) as usize);
+        Ok(added + past)
     }
 
     fn hsetnx(&mut self, key: &[u8], field: &[u8], value: &[u8]) -> Out<bool> {
@@ -2297,10 +2399,17 @@ impl Store for SqlStore<'_, '_> {
         let l = Limits::current();
         let sql = format!(
             "WITH ins AS (INSERT INTO redis.hash_{db} (key, field, value) VALUES ($1, $2, $3) \
-                          ON CONFLICT (key, field) DO NOTHING RETURNING 1), \
+                          ON CONFLICT (key, field) DO UPDATE \
+                          SET value = EXCLUDED.value, expires_at = NULL \
+                          WHERE NOT {visible} \
+                          RETURNING (xmax = 0) AS added), \
                   {} \
-             SELECT (SELECT count(*) FROM ins)::bigint, {PRE_COLS}",
-            pre_cte(db, "hash", 1, 4, "EXISTS (SELECT 1 FROM ins)")
+             SELECT (SELECT count(*) FROM ins)::bigint, {PRE_COLS}, \
+                    (SELECT count(*) FROM ins WHERE NOT added)::bigint",
+            pre_cte(db, "hash", 1, 4, "EXISTS (SELECT 1 FROM ins WHERE added)"),
+            visible = crate::hfe::VISIBLE
+                .replace("expires_at", "redis.hash_{db}.expires_at")
+                .replace("{db}", &db.to_string()),
         );
         let tbl = self
             .client
@@ -2316,50 +2425,183 @@ impl Store for SqlStore<'_, '_> {
             .map_err(|e| failed("HSETNX", e))?;
         let row = tbl.first();
         let added = row.get::<i64>(1).ok().flatten().unwrap_or(0) > 0;
+        let past = row.get::<i64>(5).ok().flatten().unwrap_or(0) > 0;
         if added {
             let pre = pre_at!(row, 2);
             let mut enc = pre.enc(Enc::Listpack).unwrap_or(Enc::Listpack);
             enc = encoding::hash_presize(enc, 1, [field.len(), value.len()], &l);
-            enc = encoding::hash_grown(enc, pre.len() + 1, &l);
+            enc = encoding::hash_grown(enc, pre.len() + usize::from(!past), &l);
             self.sync_enc("HSETNX", key, &pre, KeyKind::Hash, enc, false)?;
         }
+        crate::hfe::overwrote(key, usize::from(past));
         Ok(added)
     }
 
-    /// The encoding row goes with the last field.
+    /// The encoding row goes with the last field. A field past its deadline
+    /// is not there to delete, but keeps the hash.
     fn hdel(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<i64> {
         let db = self.db;
+        let visible = crate::hfe::VISIBLE;
         let sql = format!(
             "WITH d AS (DELETE FROM redis.hash_{db} WHERE key = $1 AND field = ANY($2::bytea[]) \
-                        RETURNING 1), \
+                          AND {visible} RETURNING 1), \
                   e AS (DELETE FROM redis.encoding_{db} WHERE key = $1 \
                           AND NOT EXISTS (SELECT 1 FROM redis.hash_{db} h \
-                                          WHERE h.key = $1 AND h.field <> ALL($2::bytea[]))) \
+                                          WHERE h.key = $1 \
+                                            AND NOT (h.field = ANY($2::bytea[]) AND {visible}))) \
              SELECT count(*)::bigint FROM d"
         );
         self.write_int("HDEL", &sql, &[key.into(), arr(fields).into()])
     }
 
+    /// The fields' deadlines are read and their rows locked, the replies
+    /// worked out field by field as Redis takes them, then the deadlines,
+    /// deletions and encoding row written in one statement.
+    fn hexpire(
+        &mut self,
+        key: &[u8],
+        fields: &[Vec<u8>],
+        at_ms: i64,
+        cond: ExpireCond,
+    ) -> Out<Option<Vec<i64>>> {
+        use crate::hfe::{DELETED, NO_FIELD, NOT_MET, SET};
+        let db = self.db;
+        let now_ms = crate::server::now_ms();
+        let Some((_, mut held)) = self.field_deadlines("HEXPIRE", key, fields, true)? else {
+            return Ok(None);
+        };
+        let mut codes = Vec::with_capacity(fields.len());
+        let (mut deleted, mut set): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        for f in fields {
+            let Some(was) = held.get(f).copied() else {
+                codes.push(NO_FIELD);
+                continue;
+            };
+            if !cond.allows(was, at_ms) {
+                codes.push(NOT_MET);
+                continue;
+            }
+            set.retain(|s| s != f);
+            if at_ms <= now_ms {
+                held.remove(f);
+                deleted.push(f.clone());
+                codes.push(DELETED);
+            } else {
+                held.insert(f.clone(), Some(at_ms));
+                set.push(f.clone());
+                codes.push(SET);
+            }
+        }
+        if !set.is_empty() {
+            crate::hfe::mark(db);
+        }
+        // A field keeps its place (`seq`) whatever its deadline. Whether any
+        // field is left is judged against the rows the statement started
+        // from, less the ones it deletes.
+        let sql = format!(
+            "WITH del AS (DELETE FROM redis.hash_{db} WHERE key = $1 AND field = ANY($2::bytea[])), \
+                  upd AS (UPDATE redis.hash_{db} SET expires_at = {at} \
+                          WHERE key = $1 AND field = ANY($3::bytea[])), \
+                  rest AS (SELECT EXISTS (SELECT 1 FROM redis.hash_{db} \
+                                          WHERE key = $1 AND field <> ALL($2::bytea[])) AS live), \
+                  de AS (DELETE FROM redis.expiry_{db} WHERE key = $1 AND NOT (SELECT live FROM rest)), \
+                  dn AS (DELETE FROM redis.encoding_{db} WHERE key = $1 AND NOT (SELECT live FROM rest)) \
+             SELECT 1",
+            at = crate::hfe::ts(4),
+        );
+        self.client
+            .update_kept(
+                &sql,
+                &[
+                    key.into(),
+                    arr(&deleted).into(),
+                    arr(&set).into(),
+                    at_ms.into(),
+                ],
+            )
+            .map_err(|e| failed("HEXPIRE", e))?;
+        Ok(Some(codes))
+    }
+
+    fn httl(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<FieldTtl>>> {
+        let Some((_, held)) = self.field_deadlines("HTTL", key, fields, false)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            fields
+                .iter()
+                .map(|f| match held.get(f) {
+                    None => FieldTtl::Missing,
+                    Some(None) => FieldTtl::Persistent,
+                    Some(Some(at)) => FieldTtl::At(*at),
+                })
+                .collect(),
+        ))
+    }
+
+    /// A field that loses its deadline keeps its place.
+    fn hpersist(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Option<Vec<i64>>> {
+        use crate::hfe::{NO_FIELD, NO_TTL, PERSISTED};
+        let db = self.db;
+        let Some((_, mut held)) = self.field_deadlines("HPERSIST", key, fields, true)? else {
+            return Ok(None);
+        };
+        let mut persisted: Vec<Vec<u8>> = Vec::new();
+        let codes = fields
+            .iter()
+            .map(|f| match held.get(f).copied() {
+                None => NO_FIELD,
+                Some(None) => NO_TTL,
+                Some(Some(_)) => {
+                    held.insert(f.clone(), None);
+                    persisted.push(f.clone());
+                    PERSISTED
+                }
+            })
+            .collect();
+        if !persisted.is_empty() {
+            let sql = format!(
+                "UPDATE redis.hash_{db} SET expires_at = NULL \
+                 WHERE key = $1 AND field = ANY($2::bytea[])"
+            );
+            self.client
+                .update_kept(&sql, &[key.into(), arr(&persisted).into()])
+                .map_err(|e| failed("HPERSIST", e))?;
+        }
+        Ok(Some(codes))
+    }
+
     /// One statement. The sum is taken as `numeric` and must land in range,
     /// so an overflow updates nothing instead of raising; a refusal is then
-    /// told apart by looking at the value.
+    /// told apart by looking at the value. The field keeps its deadline; one
+    /// past it counts from 0, as a new field, and loses it.
     fn hincrby(&mut self, key: &[u8], field: &[u8], delta: i64) -> Out<Num<i64>> {
         let db = self.db;
         let l = Limits::current();
+        let t = format!("redis.hash_{db}");
+        let past = format!(
+            "NOT {}",
+            crate::hfe::VISIBLE.replace("expires_at", &format!("{t}.expires_at"))
+        );
+        let old = format!("encode({t}.value, 'escape')");
         let sql = format!(
-            "WITH up AS (INSERT INTO redis.hash_{db} (key, field, value) \
+            "WITH up AS (INSERT INTO {t} (key, field, value) \
              VALUES ($1, $2, convert_to($3::text, 'UTF8')) \
              ON CONFLICT (key, field) DO UPDATE \
-             SET value = convert_to((encode(redis.hash_{db}.value, 'escape')::numeric + $3)::text, 'UTF8') \
-             WHERE encode(redis.hash_{db}.value, 'escape') ~ '^(0|-?[1-9][0-9]*)$' \
-               AND encode(redis.hash_{db}.value, 'escape')::numeric \
-                   BETWEEN -9223372036854775808 AND 9223372036854775807 \
-               AND encode(redis.hash_{db}.value, 'escape')::numeric + $3 \
-                   BETWEEN -9223372036854775808 AND 9223372036854775807 \
+             SET value = CASE WHEN {past} THEN EXCLUDED.value \
+                              ELSE convert_to(({old}::numeric + $3)::text, 'UTF8') END, \
+                 expires_at = CASE WHEN {past} THEN NULL ELSE {t}.expires_at END \
+             WHERE {past} \
+                OR ({old} ~ '^(0|-?[1-9][0-9]*)$' \
+                    AND {old}::numeric BETWEEN -9223372036854775808 AND 9223372036854775807 \
+                    AND {old}::numeric + $3 BETWEEN -9223372036854775808 AND 9223372036854775807) \
              RETURNING CAST(encode(value, 'escape') AS bigint) AS v, (xmax = 0) AS added), \
+                  was AS (SELECT NOT {visible} AS past FROM {t} WHERE key = $1 AND field = $2), \
                   {} \
-             SELECT (SELECT v FROM up), (SELECT added FROM up), {PRE_COLS}",
-            pre_cte(db, "hash", 1, 4, "EXISTS (SELECT 1 FROM up WHERE added)")
+             SELECT (SELECT v FROM up), (SELECT added FROM up), {PRE_COLS}, \
+                    coalesce((SELECT past FROM was), false)",
+            pre_cte(db, "hash", 1, 4, "EXISTS (SELECT 1 FROM up WHERE added)"),
+            visible = crate::hfe::VISIBLE,
         );
         let tbl = self
             .client
@@ -2384,6 +2626,8 @@ impl Store for SqlStore<'_, '_> {
                 enc = encoding::hash_grown(enc, pre.len() + 1, &l);
             }
             self.sync_enc("HINCRBY", key, &pre, KeyKind::Hash, enc, false)?;
+            let past = row.get::<bool>(6).ok().flatten().unwrap_or(false);
+            crate::hfe::overwrote(key, usize::from(past));
             return Ok(Num::Value(v));
         }
         Ok(match self.hget(key, field)? {
@@ -2417,30 +2661,43 @@ impl Store for SqlStore<'_, '_> {
         let seeded = seeded.first();
         let added = seeded.get::<i64>(1).ok().flatten().unwrap_or(0) > 0;
         let pre = pre_at!(seeded, 2);
-        let current = self
+        // A field past its deadline counts from 0, as a new field, and
+        // loses the deadline; any other keeps it.
+        let held = self
             .client
             .update_kept(
                 &format!(
-                    "SELECT value FROM redis.hash_{db} WHERE key = $1 AND field = $2 FOR UPDATE"
+                    "SELECT value, NOT {} FROM redis.hash_{db} \
+                     WHERE key = $1 AND field = $2 FOR UPDATE",
+                    crate::hfe::VISIBLE
                 ),
                 args,
             )
-            .map_err(|e| failed("HINCRBYFLOAT", e))?
-            .first()
-            .get::<Vec<u8>>(1)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let text = match crate::longdouble::increment(Some(&current), delta) {
+            .map_err(|e| failed("HINCRBYFLOAT", e))?;
+        let held = held.first();
+        let past = held.get::<bool>(2).ok().flatten().unwrap_or(false);
+        let current = held.get::<Vec<u8>>(1).ok().flatten().unwrap_or_default();
+        let current = (!past).then_some(&current[..]);
+        let text = match crate::longdouble::increment(current, delta) {
             Num::Value(text) => text,
             refused => return Ok(refused),
         };
         self.client
             .update_kept(
-                &format!("UPDATE redis.hash_{db} SET value = $3 WHERE key = $1 AND field = $2"),
-                &[key.into(), field.into(), text.as_bytes().into()],
+                &format!(
+                    "UPDATE redis.hash_{db} SET value = $3, \
+                            expires_at = CASE WHEN $4 THEN NULL ELSE expires_at END \
+                     WHERE key = $1 AND field = $2"
+                ),
+                &[
+                    key.into(),
+                    field.into(),
+                    text.as_bytes().into(),
+                    past.into(),
+                ],
             )
             .map_err(|e| failed("HINCRBYFLOAT", e))?;
+        crate::hfe::overwrote(key, usize::from(past));
         let mut enc = pre.enc(Enc::Listpack).unwrap_or(Enc::Listpack);
         enc = encoding::hash_presize(enc, 0, [field.len(), text.len()], &l);
         if added {

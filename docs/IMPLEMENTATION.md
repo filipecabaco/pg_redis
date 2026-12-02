@@ -214,9 +214,11 @@ CREATE SCHEMA redis;
 -- Key-value (pattern repeats for db 0–15)
 CREATE TABLE redis.kv_0 (key BYTEA PRIMARY KEY, value BYTEA NOT NULL, expires_at TIMESTAMPTZ);
 
--- Hash and set (same pattern); `seq` is the order of insertion
+-- Hash and set (same pattern); `seq` is the order of insertion, and a hash
+-- field's `expires_at` its own TTL (HEXPIRE), NULL for none
 CREATE TABLE redis.hash_0 (key BYTEA NOT NULL, field BYTEA NOT NULL, value BYTEA NOT NULL,
-                           seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, field));
+                           seq BIGINT NOT NULL DEFAULT nextval('redis.seq'),
+                           expires_at TIMESTAMPTZ, PRIMARY KEY (key, field));
 CREATE TABLE redis.set_0 (key BYTEA NOT NULL, member BYTEA NOT NULL,
                           seq BIGINT NOT NULL DEFAULT nextval('redis.seq'), PRIMARY KEY (key, member));
 
@@ -253,7 +255,10 @@ transition (`src/memdb/encoding.rs`):
 
 - A hash is a listpack while it has at most `hash-max-listpack-entries` (512)
   fields and every field and value is at most `hash-max-listpack-value` (64)
-  bytes.
+  bytes. A field's TTL (`HEXPIRE` and its kin) changes neither: a listpack
+  hash with TTLs is still a listpack, in the order its fields came, as in
+  Valkey, and a field past its TTL still counts toward the thresholds until
+  it is removed.
 - A set is an intset while every member is an integer as Redis reads one (no
   `+`, no leading zero, no `-0`, within 64 bits) and it has at most
   `set-max-intset-entries` (512) members. Otherwise it is a listpack while it
@@ -292,7 +297,8 @@ hole.
 
 **Tables.** `redis.hash_N` and `redis.set_N` have a `seq` column, set from the
 sequence `redis.seq` when a row is inserted and left alone when a field's value
-changes, and reads order by it. `redis.encoding_N` holds a row for a key only
+changes, and reads order by it; a field's TTL leaves it alone too.
+`redis.encoding_N` holds a row for a key only
 when its contents no longer show its encoding: a converted hash or set (3,
 hashtable), a converted sorted set (4, skiplist), or a listpack set that holds
 an integer (1, listpack), which would read as an intset once its strings were
@@ -455,6 +461,33 @@ An entry's deadline is microseconds since the epoch, 0 for none. Any access
 to a key past its deadline removes it on the way (`Db::entry`), and the
 worker's once-a-second sweep removes the rest, reporting their names when
 keyspace notifications or tracking want them.
+
+**Hash fields** (the `HEXPIRE` family, `src/hfe.rs`, newer than Redis 7.2 and
+matched against Valkey 9.2.1) have deadlines of their own, in milliseconds. A
+hash keeps them in a box beside its fields: a dictionary from field to
+deadline and a lower bound on the soonest. A hash without one holds a null
+pointer there, which fits in the room `Value` already gives a sorted set, so
+a value is 104 bytes and a keyspace entry 120 with or without the feature (a
+unit test pins both). A field past its deadline stays, as in Valkey: every
+read skips it (`hfe::visible`), but `HLEN` counts it, the hash exists while it
+holds one, and `COPY`, `RENAME` and `DUMP` carry it. Each database keeps the
+keys of the hashes that have field deadlines, Valkey's
+`keys_with_volatile_items`; the once-a-second sweep walks only those,
+removing what is due, raising `hexpired` (an expired-class event) and `del`
+when the hash went, counting the fields in INFO's `expired_fields` and
+breaking a `WATCH` on the hash, and drops an entry once its key is gone or has
+no deadline left. A write naming a field past its deadline takes it as a new
+field and raises `hexpired` (a hash-class event) itself (`hfe::overwrote`).
+The box, the index entry and the copies of field names in them are allocated
+from the arena and count against `redis.maxmemory` like any other data.
+
+On the tables a field's deadline is `redis.hash_N.expires_at`, with a partial
+index over the fields that have one. Every hash read carries `hfe::VISIBLE`,
+which compares it with `clock_timestamp()` rather than the start of the
+transaction a batch of commands shares; `HLEN` and the key's existence do
+not. A bit per database in shared memory says whether its tables may hold
+any deadline: it is set before one is written and worked out from the tables
+when the server starts, and while it is clear the sweep skips the database.
 
 ### The limit and eviction
 

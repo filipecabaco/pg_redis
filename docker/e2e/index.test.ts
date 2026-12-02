@@ -5832,6 +5832,7 @@ describe("Eviction and access tracking", () => {
 	const reset = async () => {
 		await raw.send("CONFIG", "SET", "maxmemory", "0", "maxmemory-policy", "noeviction");
 		await raw.send("CONFIG", "SET", "notify-keyspace-events", "", "lfu-decay-time", "1");
+		await raw.send("CONFIG", "SET", "maxmemory-eviction-tenacity", "10");
 	};
 	const within = <T>(p: Promise<T>, ms: number) =>
 		Promise.race([p, Bun.sleep(ms).then(() => null)]);
@@ -5905,6 +5906,11 @@ describe("Eviction and access tracking", () => {
 					expect(mean).toBeLessThan(60);
 				}
 				// With every volatile key gone, nothing may be evicted: OOM.
+				// Evicting the rest takes longer than the default tenacity's
+				// 500 µs on a slow runner, and a write that runs out of time is
+				// let through, as in Redis. Lift the limit so this one waits
+				// for every volatile key to go.
+				await raw.send("CONFIG", "SET", "maxmemory-eviction-tenacity", "100");
 				await raw.send("CONFIG", "SET", "maxmemory", "1");
 				expect(errorReply(await raw.send("SET", "more", value))).toStartWith("OOM ");
 				expect(await exists("p:0")).toBe(true);

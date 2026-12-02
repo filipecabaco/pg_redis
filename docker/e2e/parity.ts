@@ -5,9 +5,15 @@
  *
  *   bun run parity.ts                     # report, exit 1 on a new difference
  *   bun run parity.ts --update-baseline   # record what differs today
+ *
+ * With `--valkey` it runs a second list instead, `parity-valkey.ts`: the
+ * commands newer than Redis 7.2, against Valkey 9.2.1, with a baseline of
+ * its own, `parity-valkey-baseline.json`. The reference is still named by
+ * `REDIS_REF_*`.
  */
 
 import { RawRedis } from "./resp";
+import { valkeyCases } from "./parity-valkey";
 
 const PG_HOST = process.env.PG_REDIS_HOST ?? "localhost";
 const PG_PORT = Number(process.env.PG_REDIS_PORT ?? 6379);
@@ -16,7 +22,12 @@ const REDIS_HOST = process.env.REDIS_REF_HOST ?? "localhost";
 const REDIS_PORT = Number(process.env.REDIS_REF_PORT ?? 6380);
 const REDIS_PASSWORD = process.env.REDIS_REF_PASSWORD ?? "";
 
-const BASELINE = new URL("./parity-baseline.json", import.meta.url).pathname;
+/** Diffing against Valkey, for the commands Redis 7.2 does not have. */
+const VALKEY = process.argv.includes("--valkey");
+const BASELINE = new URL(
+	VALKEY ? "./parity-valkey-baseline.json" : "./parity-baseline.json",
+	import.meta.url,
+).pathname;
 const updating = process.argv.includes("--update-baseline");
 
 type Cmd = Array<string>;
@@ -178,9 +189,58 @@ function functionList(reply: Buffer): string {
  */
 const CLOCK = new Set(["TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME"]);
 
+/**
+ * What the Valkey run compares where the 7.2 run's rules are too loose or too
+ * strict, or null to fall through to them. Only for `--valkey`.
+ *
+ * - `COMMAND` and `DBSIZE` byte for byte: the run asks about nine commands,
+ *   in a database it emptied.
+ * - `HTTL` and `HPTTL`, and a reply marked `clocked`, field by field as a
+ *   clock reading, as `TTL` is: gone, no TTL, or some TTL.
+ * - `DUMP` by its type byte, and for a hash with field TTLs (type 22, Valkey's
+ *   `RDB_TYPE_HASH_2`) whether the footer names an RDB version that has it.
+ *   The rest of the payload is two valid spellings of one value; restoring
+ *   one server's payload on the other (`@PEER-DUMP`) is what checks it.
+ * - `INFO` by the one field the commands move, `expired_fields`.
+ */
+function normalizeValkey(cmd: Cmd, reply: Buffer): string | null {
+	const name = cmd[0].toUpperCase();
+	const raw = () => reply.toString("latin1").replace(/\r\n/g, "\\n");
+	if (name === "COMMAND" || name === "DBSIZE") return raw();
+	if ((name === "HTTL" || name === "HPTTL" || clockedCmds.has(cmd)) && reply[0] === 0x2a) {
+		const [node] = readNode(reply, 0);
+		if (!Array.isArray(node)) return showNode(node);
+		return showNode(node.map((n) => (typeof n === "string" && n.startsWith(":") && Number(n.slice(1)) >= 0 ? ":set" : n)));
+	}
+	if (name === "DUMP" && reply[0] === 0x24) {
+		const [node] = readNode(reply, 0);
+		if (node === "$-1") return "$nil";
+		const payload = reply.subarray(reply.indexOf("\r\n") + 2, reply.length - 2);
+		const type = payload[0];
+		const version = payload.readUInt16LE(payload.length - 10);
+		return type === 22 ? `DUMP type ${type}, rdb ${version >= 80 ? ">= 80" : version}` : `DUMP type ${type}`;
+	}
+	if (name === "INFO" && reply[0] === 0x24) {
+		const field = reply.toString("latin1").match(/\r\n(expired_fields:\d+)\r\n/);
+		return field ? field[1] : "no expired_fields";
+	}
+	return null;
+}
+
+/** Commands whose reply is clock readings, compared by class. */
+const clockedCmds = new WeakSet<Cmd>();
+const clocked = (cmd: Cmd): Cmd => {
+	clockedCmds.add(cmd);
+	return cmd;
+};
+
 /** The comparable form of one reply, given the command that produced it. */
 function normalize(cmd: Cmd, reply: Buffer): string {
 	const name = cmd[0].toUpperCase();
+	if (VALKEY) {
+		const v = normalizeValkey(cmd, reply);
+		if (v !== null) return v;
+	}
 	if (SHAPE_ONLY.has(name)) return shape(reply);
 	const stride = SCAN_FAMILY.get(name);
 	if (stride !== undefined && reply[0] === 0x2a) return scanForm(reply, stride);
@@ -1817,6 +1877,12 @@ c(
 	["ACL", "LOG", "nope"],
 );
 
+// The Valkey run's cases replace all of the above: see `parity-valkey.ts`.
+if (VALKEY) {
+	cases.length = 0;
+	valkeyCases(c, { anyOrder, clocked });
+}
+
 const REPLY_TIMEOUT_MS = Number(process.env.PARITY_TIMEOUT_MS ?? 5000);
 
 /**
@@ -1837,7 +1903,7 @@ class Server {
 	}
 
 	/** The reply, or null when none arrived before `REPLY_TIMEOUT_MS`. */
-	async send(...cmd: string[]): Promise<Buffer | null> {
+	async send(...cmd: Array<string | Buffer>): Promise<Buffer | null> {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const timeout = new Promise<null>((resolve) => {
 			timer = setTimeout(() => resolve(null), REPLY_TIMEOUT_MS);
@@ -1873,18 +1939,113 @@ async function runCase(server: Server, kase: Case): Promise<string[]> {
 	return out;
 }
 
+/**
+ * Every keyspace event a server publishes, heard on a connection of its own
+ * and kept as "event key", in order. Only for `--valkey`, whose `@EVENTS`
+ * steps read them.
+ */
+class Events {
+	private sub!: RawRedis;
+	private heard: string[] = [];
+	constructor(private readonly opts: { host: string; port: number; password: string }) {}
+
+	async connect() {
+		this.sub = await new RawRedis().connect(this.opts);
+		await this.sub.send("PSUBSCRIBE", "__keyevent@*__:*");
+		void this.pump();
+		return this;
+	}
+
+	private async pump() {
+		while (!this.sub.closed) {
+			const m = await this.sub.next();
+			if (m.length === 0) return;
+			const [node] = readNode(m, 0);
+			if (Array.isArray(node) && node[0] === "$pmessage") {
+				const event = String(node[2]).split("__:")[1];
+				this.heard.push(`${event} ${String(node[3]).slice(1)}`);
+			}
+		}
+	}
+
+	/** What was heard since the last call, once the server has had time to
+	 * publish what its last command raised. Grouped by key, each key's
+	 * events in the order they came: the expiry cycle visits keys in an
+	 * order of its own. */
+	async take(): Promise<string> {
+		await Bun.sleep(300);
+		const heard = this.heard.splice(0);
+		const key = (e: string) => e.slice(e.indexOf(" ") + 1);
+		const sorted = heard
+			.map((e, i) => [e, i] as const)
+			.sort(([a, i], [b, j]) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : i - j))
+			.map(([e]) => e);
+		return sorted.join(" | ") || "(none)";
+	}
+}
+
+/** What every Valkey-run case starts from. */
+const VALKEY_RESET: Cmd[] = [
+	["CONFIG", "SET", "notify-keyspace-events", ""],
+	["DEBUG", "SET-ACTIVE-EXPIRE", "1"],
+	["CONFIG", "SET", "maxmemory", "0"],
+	["FLUSHDB"],
+	["CONFIG", "RESETSTAT"],
+];
+
+/**
+ * A case on both servers a step at a time, for `--valkey`: `@SLEEP` waits on
+ * both at once, and `@PEER-DUMP` needs the other server's last `DUMP`.
+ */
+async function runCaseLockstep(
+	servers: [Server, Server],
+	events: [Events, Events],
+	kase: Case,
+): Promise<[string[], string[]]> {
+	for (const cmd of VALKEY_RESET) {
+		for (const s of servers) await s.send(...cmd);
+	}
+	await Promise.all(events.map((e) => e.take()));
+	const out: [string[], string[]] = [[], []];
+	const dumps: [Buffer, Buffer] = [Buffer.alloc(0), Buffer.alloc(0)];
+	for (const cmd of kase.cmds) {
+		if (process.env.PARITY_TRACE) console.error(`  > ${cmd.join(" ").slice(0, 200)}`);
+		if (cmd[0] === "@SLEEP") {
+			await Bun.sleep(Number(cmd[1]));
+			for (const o of out) o.push("slept");
+			continue;
+		}
+		if (cmd[0] === "@EVENTS") {
+			const heard = await Promise.all(events.map((e) => e.take()));
+			out[0].push(heard[0]);
+			out[1].push(heard[1]);
+			continue;
+		}
+		for (const i of [0, 1] as const) {
+			const args = cmd.map((a) => (a === "@PEER-DUMP" ? dumps[1 - i] : a));
+			const reply = await servers[i].send(...args);
+			if (reply !== null && cmd[0].toUpperCase() === "DUMP" && reply[0] === 0x24) {
+				const at = reply.indexOf("\r\n") + 2;
+				dumps[i] = reply.length > at ? Buffer.from(reply.subarray(at, reply.length - 2)) : Buffer.alloc(0);
+			}
+			out[i].push(reply === null ? "NO REPLY — connection dropped" : normalize(cmd, reply));
+		}
+	}
+	return out;
+}
+
 async function compareHalf(
 	half: string,
 	pg: Server,
 	redis: Server,
+	events?: [Events, Events],
 ): Promise<Difference[]> {
 	const found: Difference[] = [];
 	for (const kase of cases) {
 		if (process.env.PARITY_TRACE) console.error(`[${half}] ${kase.name}`);
-		const [mine, theirs] = [
-			await runCase(pg, kase),
-			await runCase(redis, kase),
-		];
+		const [mine, theirs] = events
+			? await runCaseLockstep([pg, redis], events, kase)
+			: [await runCase(pg, kase), await runCase(redis, kase)];
 		for (const [i, cmd] of kase.cmds.entries()) {
 			const kind = classify(mine[i], theirs[i]);
 			if (kind) {
@@ -1910,11 +2071,15 @@ const redisOpts = {
 	password: REDIS_PASSWORD,
 };
 const reference = await new Server(redisOpts).connect();
+// The Valkey run listens for keyspace events on both servers.
+const events: [Events, Events] | undefined = VALKEY
+	? [await new Events(pgOpts).connect(), await new Events(redisOpts).connect()]
+	: undefined;
 
 const differences: Difference[] = [];
 for (const half of ["cache", "durable"]) {
 	const pg = await new Server(pgOpts, half).connect();
-	differences.push(...(await compareHalf(half, pg, reference)));
+	differences.push(...(await compareHalf(half, pg, reference, events)));
 }
 
 const key = (d: Difference) => `${d.half} | ${d.case} | ${d.at} | ${d.cmd}`;

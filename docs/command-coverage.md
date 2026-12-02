@@ -376,13 +376,19 @@ stops it. A script whose source names `SELECT`, `MOVE`, `COPY`, `SWAPDB` or
 
 Redis 7.2 has 242 top-level commands, and pg_redis accepts 237 of them, one
 per row above. The five it does not accept are `PSYNC`, `REPLCONF`,
-`RESTORE-ASKING`, `SYNC` and `SENTINEL`: replication and cluster-migration
-internals, and Redis Sentinel. All of them are out of scope.
+`RESTORE-ASKING`, `SYNC` and `SENTINEL`, and they are deliberate non-goals:
+`PSYNC`, `SYNC` and `REPLCONF` are Redis replication's protocol, and
+PostgreSQL's streaming replication is what replicates a logged database;
+`RESTORE-ASKING` moves keys between the nodes of a cluster, and there is no
+cluster to migrate ([non-goals](PARITY.md#deliberate-non-goals)). Sentinel is
+out of scope.
 
-Commands added after 7.2 are outside that count. The nine per-field hash TTL
-commands are implemented, as Valkey 9.2.1 has them, and are the nine rows
+Commands added after 7.2 are outside that count, and are compared against
+Valkey 9.2.1, the BSD-licensed fork of Redis, never against a Redis newer
+than 7.2 ([The Valkey run](PARITY.md#the-valkey-run)). The nine per-field hash
+TTL commands are implemented, as Valkey 9.2.1 has them, and are the nine rows
 past the 237 (see [Hashes](#hashes)). The hash commands Valkey 9 built on
-them, `HGETDEL`, `HGETEX` and `HSETEX`, are not.
+them, `HGETDEL`, `HGETEX` and `HSETEX`, are not implemented.
 
 A test asserts that the parser rejects every command named here except
 `RESTORE-ASKING`, which it skips, so this paragraph cannot go stale unnoticed. It did once, naming as absent two commands that had

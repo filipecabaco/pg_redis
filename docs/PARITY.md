@@ -8,8 +8,10 @@
     numbers: pg_redis accepts 237 of Redis 7.2's 242 commands, and none of the
     2,464 replies the parity harness compares differ from x86-64 Redis 7.2.
     It also accepts the nine hash-field TTL commands
-    ([Beyond 7.2](#beyond-72-hash-field-ttls)), which are newer than 7.2 and
-    behave as Valkey 9.2.1's do.
+    ([Beyond 7.2](#beyond-72-hash-field-ttls)), which are newer than 7.2: a
+    second run of the harness compares them with Valkey 9.2.1, and none of
+    its 834 replies differ. The commands pg_redis will not implement are
+    [non-goals](#deliberate-non-goals).
 
 What is left between pg_redis and Redis, why the headline number does not say
 so, and what has to be decided before the next block of work starts.
@@ -147,6 +149,57 @@ Known differences from Valkey 9.2.1, by design:
   too; every other payload is stamped 11, as Redis 7.2 stamps it.
 - **On the tables a deadline past the year 294247 is kept as that year**,
   `timestamptz`'s range; in memory it is kept as given.
+
+### The Valkey run
+
+Commands newer than Redis 7.2 are compared against Valkey 9.2.1, never
+against a Redis newer than 7.2. `parity.ts --valkey` runs a second case list,
+`docker/e2e/parity-valkey.ts`, against the `valkey` service
+(`valkey/valkey:9.2.1`, the Debian image, as for Redis), on both halves, and
+gates on a baseline of its own, `docker/e2e/parity-valkey-baseline.json`:
+
+```bash
+mise run parity-valkey           # gate: fails on a difference not already recorded
+mise run parity-valkey-update    # re-record after fixing or accepting one
+```
+
+The 7.2 run is unchanged, and CI's parity job runs both. The cases cover the
+nine commands and what they do to the commands around them: the replies
+field by field; every condition and combination; the line's errors, their
+order, and their order against `WRONGTYPE`; arity; deadlines already past and
+far in the future; `HSET`, `HSETNX`, `HINCRBY` and `HINCRBYFLOAT` over a
+field with a TTL; `HGETALL`, `HSCAN`, `HRANDFIELD` and `OBJECT ENCODING`
+through a listpack and a hashtable; `COPY`, `RENAME`, `DUMP` and `RESTORE`;
+keyspace events and their classes; `WATCH` and `MULTI`; and `maxmemory`.
+Beyond what the 7.2 run does, it:
+
+- **Stops the expiry cycle** (`DEBUG SET-ACTIVE-EXPIRE 0`, which is why the
+  `valkey` service turns DEBUG on) to look at a field past its TTL before it
+  is reaped, which is otherwise a race against Valkey's cycle. Every case
+  starts with the cycle on, keyspace events off, `maxmemory` 0, the stats
+  reset and the database empty.
+- **Runs both servers a step at a time**, so `@SLEEP` waits on both, and an
+  argument `@PEER-DUMP` is the payload the other server's last `DUMP`
+  returned: each restores what the other wrote.
+- **Listens for keyspace events** on a connection of its own per server;
+  `@EVENTS` compares what each heard since the last one, grouped by key, as
+  the expiry cycles visit keys in orders of their own.
+- **Compares by class** what is a clock or a byte-level choice: `HTTL` and
+  `HPTTL` replies as gone, no TTL or some TTL, as the 7.2 run compares
+  `TTL`; `DUMP` by its type byte, and for a hash with field TTLs whether its
+  version is one that has that type; `INFO` by `expired_fields`. `COMMAND` is
+  compared byte for byte.
+
+### Deliberate non-goals
+
+`PSYNC`, `SYNC` and `REPLCONF` are Redis replication's own protocol, and
+`RESTORE-ASKING` is a cluster migrating slots between nodes. pg_redis
+implements neither and will not: a logged database is replicated by
+PostgreSQL's streaming replication, and there is no cluster to migrate slots
+in. `MIGRATE` is implemented, as a copy of keys to another server, but not as
+a step of a cluster's slot migration. `SENTINEL` is likewise out of scope. Of
+the commands newer than 7.2, Valkey 9's `HSETEX`, `HGETEX` and `HGETDEL` are
+not implemented.
 
 ## Tier 1 — commands we have that behave differently
 

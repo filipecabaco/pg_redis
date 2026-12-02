@@ -1100,6 +1100,14 @@ It normalises four things and nothing else:
 
 Differences are classified as `value`, `error-vs-value`, `error-code` or
 `error-text`, and the known ones live in `docker/e2e/parity-baseline.json`.
+
+The commands newer than Redis 7.2 have a run of their own against Valkey
+9.2.1, `mise run parity-valkey` (`parity.ts --valkey`), with its own cases
+in `docker/e2e/parity-valkey.ts` and its own baseline,
+`docker/e2e/parity-valkey-baseline.json`. It stops the expiry cycle where a
+case needs to see a field past its TTL, runs the two servers in lockstep so
+each can restore the other's `DUMP`, and compares keyspace events; see
+[The Valkey run](PARITY.md#the-valkey-run).
 **CI gates on new differences only.** A gate on zero differences would fail on
 every run today, and one that failed always would be turned off.
 

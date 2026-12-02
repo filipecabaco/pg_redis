@@ -160,9 +160,12 @@ CREATE EXTENSION pg_redis;
 pg_redis has no versioned upgrade scripts yet: `CREATE EXTENSION` builds the
 tables a build needs, and a newer build over tables an older one created can
 find a column missing. The worker names it in the server log when it starts.
-The hash-field TTLs (`HEXPIRE`) added `redis.hash_N.expires_at`; to add it to
-an existing install in place, keeping its data, run as a superuser in the
-`redis.database`:
+Each change below can be applied to an existing install in place, keeping its
+data, as a superuser in the `redis.database`.
+
+### Hash-field TTLs
+
+The hash-field TTLs (`HEXPIRE`) added `redis.hash_N.expires_at`:
 
 ```sql
 DO $$
@@ -178,6 +181,33 @@ $$;
 
 Then recreate the views, which read the new column: run the `sql/views.sql`
 of the new build, as `psql -f`, and restart PostgreSQL.
+
+### Random members of sets and sorted sets
+
+Sets and sorted sets on logged databases pick random members through a `draw`
+column (`redis.set_N.draw`, `redis.zset_N.draw`) and an index on
+`(key, draw)`. Without them SPOP, SRANDMEMBER and ZRANDMEMBER fail:
+
+```sql
+DO $$
+DECLARE
+  t text;
+BEGIN
+  FOR n IN 0..15 LOOP
+    FOREACH t IN ARRAY ARRAY['set', 'zset'] LOOP
+      EXECUTE format('ALTER TABLE redis.%s_%s ADD COLUMN IF NOT EXISTS draw '
+                     'double precision NOT NULL DEFAULT random()', t, n);
+      EXECUTE format('CREATE INDEX IF NOT EXISTS %s_%s_key_draw ON redis.%s_%s (key, draw)',
+                     t, n, t, n);
+    END LOOP;
+  END LOOP;
+END
+$$;
+```
+
+Each table is rewritten once, to give every existing member its own random
+`draw`, and holds an exclusive lock while it is; on a large install, run it
+when the logged databases are quiet.
 
 ## Verify workers are running
 

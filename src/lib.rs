@@ -1603,7 +1603,16 @@ mod tests {
     /// other test.
     const ORDER_DB: u8 = 12;
 
+    /// The encoding thresholds are server-wide, and the tests run at once:
+    /// one that moves them holds this lock alone, the ones that read them
+    /// share it, each until its transaction ends.
+    const THRESHOLDS_LOCK: i64 = 0x7067_7264;
+
     fn clear_order_db() {
+        Spi::run(&format!(
+            "SELECT pg_advisory_xact_lock_shared({THRESHOLDS_LOCK})"
+        ))
+        .unwrap();
         for db in [ORDER_DB, ORDER_DB - 1] {
             for tbl in [
                 "kv", "hash", "list", "set", "zset", "stream", "expiry", "encoding",
@@ -1926,6 +1935,7 @@ mod tests {
 
     #[pg_test]
     fn config_set_moves_the_thresholds() {
+        Spi::run(&format!("SELECT pg_advisory_xact_lock({THRESHOLDS_LOCK})")).unwrap();
         clear_order_db();
         run_line("CONFIG SET hash-max-listpack-entries 2");
         run_line("HSET cs a 1 b 2");

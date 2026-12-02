@@ -503,7 +503,7 @@ mod tests {
             assert_eq!(back, want_back);
         };
         check(&z);
-        while z.len() > 0 {
+        while !z.is_empty() {
             let first = z.iter().next().map(|(m, _)| m.to_vec()).unwrap();
             let last = z
                 .iter_rev_from(z.len())

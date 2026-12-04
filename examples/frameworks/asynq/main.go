@@ -205,7 +205,15 @@ func main() {
 	revoke := must(client.Enqueue(asynq.NewTask("revoke", nil), asynq.Queue("jobs"), asynq.MaxRetry(10)))
 
 	firstErr := waitFor(10*time.Second, 1, func(e event) bool { return e.ID == flaky.ID && strings.HasPrefix(e.Ev, "error") })
-	retryList := must(insp.ListRetryTasks("jobs"))
+	// The handler reports its error before it returns, and asynq moves the
+	// task to the retry set only after: look until it is there, briefly.
+	var retryList []*asynq.TaskInfo
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		retryList = must(insp.ListRetryTasks("jobs"))
+		if containsID(retryList, flaky.ID) || time.Now().After(deadline) {
+			break
+		}
+	}
 	check("failed task waits in the retry set", containsID(retryList, flaky.ID), "%d in retry", len(retryList))
 	_ = firstErr
 	st = waitState(insp, "jobs", flaky.ID, "completed", 15*time.Second)

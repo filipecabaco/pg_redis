@@ -200,6 +200,46 @@ in shared memory (`src/dblock.rs`). Only the dispatchers take them.
   clients meanwhile, so a long script on database 0 delays the commands queued
   behind a database-0 command on another worker.
 
+### Commands from SQL
+
+`redis.exec` and `redis.pipeline` (`src/sqlapi.rs`, user guide in
+[Redis from SQL and HTTP](sql-api.md)) run commands in the calling backend, not on a
+worker. Every structure a command needs is in shared memory, set up by the
+postmaster and inherited by every backend: the memory engine's arena and its
+LWLocks, the database locks, the WATCH counters, the tracking table, the
+configuration. So a backend runs the command itself, with no hop: `execute_mem`
+for a memory database, `execute` on the caller's SPI connection, in a
+subtransaction, for a logged one.
+
+Three things differ from a worker, and each has its own rule:
+
+- **The caller's transaction.** A logged write is part of it. Its WATCH bumps
+  and tracking invalidations (`worker::Writes`) are held back to an
+  `XACT_EVENT_COMMIT` callback, and dropped on abort: published as the command
+  ran, a client that WATCHed between the write and the commit would read the old
+  value and EXEC over a write it never saw. `PREPARE TRANSACTION` is refused
+  (`XACT_EVENT_PRE_PREPARE`), since its commit would happen in a session that has
+  nothing to publish. Memory writes are published at once, as they are visible
+  at once.
+- **Lock order.** A worker takes database locks only before its transaction
+  starts, so it never waits for one while holding a row lock. A backend's
+  transaction may already hold rows, so a backend never *waits* for a database
+  lock: `dblock::try_hold` takes all of a plan or none, and the backend retries
+  with a backoff for two seconds, then answers `BUSY`. A cycle with a worker's
+  `EXEC` costs a retry, never an undetectable deadlock.
+- **Re-entry.** A trigger fired by a worker's write, or a routed `PUBLISH`, runs
+  inside a held run; `redis.exec` from there would take the locks a second time.
+  `dblock::holding()` refuses it.
+
+A backend that dies holding a database lock releases it in the same
+`before_shmem_exit` hook the workers use.
+
+The cost of this design is concurrency on the memory engine. Each command holds
+its database's LWLock exclusive, and over RESP only the workers' dispatchers ever
+take it; over SQL, every backend calling `redis.exec` does. See
+[Performance](sql-api.md#performance) for what that does to the tail at high
+client counts.
+
 ---
 
 ## 2. Storage backends
@@ -1400,6 +1440,11 @@ chown -R pgu /usr/lib/postgresql/*/lib /usr/share/postgresql/*/extension
 sudo -u pgu env HOME=/home/pgu PATH=/home/pgu/.cargo/bin:$PATH \
   RUSTUP_HOME=$HOME/.rustup CARGO_HOME=/home/pgu/.cargo cargo pgrx test pg17
 ```
+
+`mise run test-pg-docker` does all of that in a container (`docker/test/Dockerfile`),
+as CI's `test` job does, with the PostgreSQL build kept in a volume. It is also the
+way to run the suite on a Mac whose pgrx toolchain stopped building after an SDK
+update.
 
 `cargo pgrx init --pgN download` fetches from `ftp.postgresql.org`, which is not
 always reachable. Pointing pgrx at the PGDG packages

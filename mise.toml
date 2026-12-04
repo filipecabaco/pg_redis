@@ -75,6 +75,13 @@ run = [
   "cargo pgrx test pg17",
 ]
 
+[tasks.test-pg-docker]
+description = "Run the pgrx integration tests in a Linux container, as CI does (PG=15|16|17, default 17)"
+run = [
+  "docker build -q -t pg_redis-test -f docker/test/Dockerfile .",
+  "docker run --rm -e PG=${PG:-17} -v $PWD:/src -v pg_redis-test-cargo:/home/tester/.cargo/registry -v pg_redis-test-target:/home/tester/target -v pg_redis-test-pgrx:/home/tester/.pgrx pg_redis-test",
+]
+
 [tasks.test]
 description = "Run all tests (unit + pgrx integration)"
 depends = ["test-unit", "test-pg"]
@@ -305,3 +312,7 @@ echo "wrote docs/bench.json: commit it with the change it measures"
 [tasks.bench-suite]
 description = "Benchmark the four storage policies against Redis on pinned CPUs (docker/bench/suite.exs)"
 run = "elixir docker/bench/suite.exs"
+
+[tasks.bench-sqlapi]
+description = "Benchmark RESP vs redis.exec over SQL vs the same through PostgREST, with baselines (docker/bench/sqlapi.exs)"
+run = "elixir docker/bench/sqlapi.exs"

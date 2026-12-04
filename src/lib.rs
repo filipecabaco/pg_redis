@@ -38,6 +38,7 @@ pub(crate) mod scripting;
 pub(crate) mod server;
 pub(crate) mod shared;
 pub(crate) mod shm;
+pub(crate) mod sqlapi;
 pub(crate) mod storage;
 pub(crate) mod store;
 pub(crate) mod stream;

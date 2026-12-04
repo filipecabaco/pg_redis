@@ -7213,3 +7213,264 @@ for (const half of HALVES) {
 		}, 60_000);
 	});
 }
+
+describe("Redis commands from SQL (redis.exec, redis.pipeline)", () => {
+	type Q = typeof sql;
+	// The reply as JSON text, parsed: what PostgREST would send back. The
+	// JSON goes over as text: a string bound to a jsonb parameter is encoded
+	// again, as a JSON string.
+	const exec = async (cmd: string[], db: number, q: Q = sql): Promise<unknown> => {
+		const [{ r }] = await q`SELECT redis.exec(
+			ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(cmd)}::text::jsonb)), ${db}::int)::text AS r`;
+		return JSON.parse(r);
+	};
+	const pipeline = async (cmds: unknown[], db: number): Promise<unknown> => {
+		const [{ r }] = await sql`SELECT redis.pipeline(${JSON.stringify(cmds)}::text::jsonb, ${db}::int)::text AS r`;
+		return JSON.parse(r);
+	};
+	const on = async (db: number) => {
+		const c = await new RawRedis().connect();
+		await c.send("SELECT", String(db));
+		return c;
+	};
+	const within = <T>(p: Promise<T>, ms: number) =>
+		Promise.race([p, Bun.sleep(ms).then(() => null)]);
+
+	for (const [half, db] of [
+		["memory", 0],
+		["logged", 8],
+	] as const) {
+		test(`a write from SQL is read over RESP, and back (${half})`, async () => {
+			const c = await on(db);
+			try {
+				await c.send("DEL", "sx:k", "sx:h", "sx:n");
+				expect(await exec(["SET", "sx:k", "from sql"], db)).toBe("OK");
+				expect((await c.bulk("GET", "sx:k"))?.toString()).toBe("from sql");
+				await c.send("HSET", "sx:h", "a", "1", "b", "2");
+				expect(await exec(["HGET", "sx:h", "b"], db)).toBe("2");
+				expect(await exec(["INCRBY", "sx:n", "41"], db)).toBe(41);
+				expect(await exec(["INCR", "sx:n"], db)).toBe(42);
+				expect(await exec(["GET", "sx:missing"], db)).toBeNull();
+				expect(await exec(["LRANGE", "sx:missing", "0", "-1"], db)).toEqual([]);
+			} finally {
+				await c.send("DEL", "sx:k", "sx:h", "sx:n");
+				c.close();
+			}
+		});
+
+		test(`a Redis error is a SQL error (${half})`, async () => {
+			await exec(["SET", "sx:str", "x"], db);
+			await expect(exec(["LPUSH", "sx:str", "a"], db)).rejects.toThrow(/WRONGTYPE/);
+			await expect(exec(["INCR", "sx:str"], db)).rejects.toThrow(/not an integer/);
+			await expect(exec(["NOPE"], db)).rejects.toThrow(/^ERR|unknown command/);
+			await exec(["DEL", "sx:str"], db);
+		});
+
+		test(`a pipeline answers every command in order, errors in place (${half})`, async () => {
+			await exec(["DEL", "sx:p"], db);
+			expect(
+				await pipeline(
+					[["SET", "sx:p", 1], ["INCRBY", "sx:p", 9], ["LPUSH", "sx:p", "x"], ["BOGUS"], "no", ["GET", "sx:p"]],
+					db,
+				),
+			).toEqual([
+				{ result: "OK" },
+				{ result: 10 },
+				{ error: expect.stringMatching(/^WRONGTYPE/) },
+				{ error: expect.stringMatching(/^ERR/) },
+				{ error: expect.stringMatching(/^ERR/) },
+				{ result: "10" },
+			]);
+			await exec(["DEL", "sx:p"], db);
+		});
+
+		test(`a SQL write breaks a WATCH over RESP once it commits (${half})`, async () => {
+			const w = await on(db);
+			try {
+				await w.send("SET", "sx:w", "old");
+				await w.send("WATCH", "sx:w");
+				await exec(["SET", "sx:w", "new"], db);
+				await w.send("MULTI");
+				await w.send("SET", "sx:w", "watcher");
+				expect(decode(await w.send("EXEC"))).toBeNull();
+				expect(await exec(["GET", "sx:w"], db)).toBe("new");
+			} finally {
+				await w.send("DEL", "sx:w");
+				w.close();
+			}
+		});
+	}
+
+	test("a logged write is published at commit: a WATCH taken before the commit still breaks", async () => {
+		// Published as the command ran, the WATCH below would be taken after
+		// it, read the old value, and EXEC over a write it never saw.
+		const w = await on(8);
+		try {
+			await w.send("SET", "sx:race", "old");
+			await sql.begin(async (tx) => {
+				await exec(["SET", "sx:race", "new"], 8, tx);
+				await w.send("WATCH", "sx:race");
+				// Not committed: the watcher still reads the old value.
+				expect((await w.bulk("GET", "sx:race"))?.toString()).toBe("old");
+			});
+			await w.send("MULTI");
+			await w.send("SET", "sx:race", "watcher");
+			expect(decode(await w.send("EXEC"))).toBeNull();
+			expect((await w.bulk("GET", "sx:race"))?.toString()).toBe("new");
+		} finally {
+			await w.send("DEL", "sx:race");
+			w.close();
+		}
+	});
+
+	test("a rolled-back logged write is gone, and breaks no WATCH", async () => {
+		const w = await on(8);
+		try {
+			await w.send("SET", "sx:rb", "kept");
+			await w.send("WATCH", "sx:rb");
+			await expect(
+				sql.begin(async (tx) => {
+					await exec(["SET", "sx:rb", "rolled back"], 8, tx);
+					throw new Error("abort");
+				}),
+			).rejects.toThrow("abort");
+			expect((await w.bulk("GET", "sx:rb"))?.toString()).toBe("kept");
+			await w.send("MULTI");
+			await w.send("SET", "sx:rb", "watcher");
+			expect(decode(await w.send("EXEC"))).toEqual(["OK"]);
+		} finally {
+			await w.send("DEL", "sx:rb");
+			w.close();
+		}
+	});
+
+	test("a memory write is not undone by a rollback, as on a connection", async () => {
+		await exec(["DEL", "sx:mem"], 0);
+		await expect(
+			sql.begin(async (tx) => {
+				await exec(["SET", "sx:mem", "stays"], 0, tx);
+				throw new Error("abort");
+			}),
+		).rejects.toThrow("abort");
+		expect(await exec(["GET", "sx:mem"], 0)).toBe("stays");
+		await exec(["DEL", "sx:mem"], 0);
+	});
+
+	test("a transaction that wrote a logged database cannot be prepared", async () => {
+		// Its commit would run in another session, which publishes nothing.
+		const [{ max }] = await sql`SELECT current_setting('max_prepared_transactions')::int AS max`;
+		expect(max).toBeGreaterThan(0);
+		const c = await sql.reserve();
+		try {
+			await c`BEGIN`;
+			await exec(["SET", "sx:2pc", "x"], 8, c as unknown as Q);
+			await expect(c`PREPARE TRANSACTION 'sx-2pc'`).rejects.toThrow(/cannot PREPARE/);
+			await c`ROLLBACK`;
+		} finally {
+			c.release();
+		}
+		expect(await exec(["GET", "sx:2pc"], 8)).toBeNull();
+	});
+
+	test("a read-only transaction reads both halves and writes neither", async () => {
+		for (const db of [0, 8]) {
+			await exec(["SET", "sx:ro", "v"], db);
+			const c = await sql.reserve();
+			try {
+				await c`BEGIN READ ONLY`;
+				expect(await exec(["GET", "sx:ro"], db, c as unknown as Q)).toBe("v");
+				await expect(exec(["SET", "sx:ro", "w"], db, c as unknown as Q)).rejects.toThrow(/^READONLY/);
+				await c`ROLLBACK`;
+			} finally {
+				c.release();
+			}
+			expect(await exec(["GET", "sx:ro"], db)).toBe("v");
+			await exec(["DEL", "sx:ro"], db);
+		}
+	});
+
+	test("a SQL write invalidates a tracking client's key", async () => {
+		const inval = await new RawRedis().connect();
+		const tracker = await on(0);
+		try {
+			const invalId = integerReply(await inval.send("CLIENT", "ID"));
+			await inval.send("SUBSCRIBE", "__redis__:invalidate");
+			await tracker.send("CLIENT", "TRACKING", "on", "REDIRECT", String(invalId));
+			await exec(["SET", "sx:tr", "1"], 0);
+			await tracker.send("GET", "sx:tr");
+			const invalidation = inval.next();
+			await exec(["SET", "sx:tr", "2"], 0);
+			const got = (await within(invalidation, 3000))?.toString() ?? "";
+			expect(got).toContain("__redis__:invalidate");
+			expect(got).toContain("sx:tr");
+		} finally {
+			await exec(["DEL", "sx:tr"], 0);
+			inval.close();
+			tracker.close();
+		}
+	});
+
+	test("binary arguments and replies: bytea in, base64 out", async () => {
+		await sql`SELECT redis.exec(ARRAY['SET'::bytea, 'sx:bin'::bytea, '\\xff00'::bytea], 0)`;
+		expect(await exec(["GET", "sx:bin"], 0)).toEqual({ base64: "/wA=" });
+		const c = await on(0);
+		try {
+			expect(await c.bulk("GET", "sx:bin")).toEqual(Buffer.from([0xff, 0x00]));
+		} finally {
+			await c.send("DEL", "sx:bin");
+			c.close();
+		}
+	});
+
+	test("what needs a connection is refused", async () => {
+		for (const cmd of [["SELECT", "1"], ["MULTI"], ["WATCH", "k"], ["SUBSCRIBE", "c"], ["BLPOP", "l", "0"], ["EVAL", "return 1", "0"], ["CONFIG", "GET", "maxmemory"]]) {
+			await expect(exec(cmd, 0)).rejects.toThrow(/needs a Redis connection/);
+		}
+		await expect(exec(["GET", "k"], 16)).rejects.toThrow(/out of range/);
+	});
+
+	test("commands from SQL count in INFO commandstats", async () => {
+		const calls = async () => {
+			const info = (await raw.bulk("INFO", "commandstats"))?.toString() ?? "";
+			return Number(info.match(/cmdstat_hexists:calls=(\d+)/)?.[1] ?? 0);
+		};
+		const before = await calls();
+		await exec(["HEXISTS", "sx:none", "f"], 0);
+		await exec(["HEXISTS", "sx:none", "f"], 8);
+		expect(await calls()).toBe(before + 2);
+	});
+
+	test("EXECUTE is not granted to PUBLIC", async () => {
+		const rows = await sql`
+			SELECT p.oid::regprocedure::text AS f, has_function_privilege('public', p.oid, 'EXECUTE') AS public
+			  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+			 WHERE n.nspname = 'redis' AND p.proname IN ('exec', 'pipeline')`;
+		expect(rows.length).toBe(3);
+		for (const r of rows) expect(r.public).toBe(false);
+	});
+
+	test("a SQL call waits out a script holding its database, then runs", async () => {
+		// A Lua script holds its database exclusive for its whole run; a
+		// backend never blocks on it, it retries until the script is done.
+		// The script writes the key last, after a busy loop (TIME is frozen
+		// inside a script, so it cannot wait on the clock); the SQL write
+		// lands after it, whatever the timing.
+		const s = await on(0);
+		try {
+			await exec(["DEL", "sx:after"], 0);
+			const busy = s.send(
+				"EVAL",
+				"local n = 0 for i = 1, 30000000 do n = n + 1 end redis.call('SET', KEYS[1], 'script') return 1",
+				"1",
+				"sx:after",
+			);
+			await Bun.sleep(20);
+			expect(await exec(["SET", "sx:after", "sql"], 0)).toBe("OK");
+			expect(decode(await busy)).toBe(1);
+			expect(await exec(["GET", "sx:after"], 0)).toBe("sql");
+		} finally {
+			await exec(["DEL", "sx:after"], 0);
+			s.close();
+		}
+	});
+});

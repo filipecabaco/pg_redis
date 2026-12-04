@@ -293,6 +293,55 @@ pub fn hold_on(locks: Option<&'static DbLocks>, plan: Plan) -> Held {
     Held { locks }
 }
 
+/// Whether this thread is inside a held run: a worker's dispatcher running
+/// commands, or a backend inside `redis.exec`.
+pub fn holding() -> bool {
+    HELD.get().is_some()
+}
+
+/// Take `plan`'s locks if none needs a wait, in ascending order; `None`, with
+/// nothing held, if one would. For a backend running commands itself
+/// (`sqlapi`): its transaction may already hold row locks, and waiting on a
+/// database lock while holding them could deadlock against a worker in a way
+/// PostgreSQL cannot detect. It retries instead.
+pub fn try_hold(plan: Plan) -> Option<Held> {
+    try_hold_on(crate::db_locks(), plan)
+}
+
+pub fn try_hold_on(locks: Option<&'static DbLocks>, plan: Plan) -> Option<Held> {
+    debug_assert!(
+        HELD.get().is_none(),
+        "a run's locks taken while another's are held"
+    );
+    HELD.set(Some(Plan::NONE));
+    let Some(l) = locks else {
+        return Some(Held { locks });
+    };
+    let exclusive = plan.exclusive;
+    let shared = plan.shared & !exclusive;
+    for db in 0..NUM_DBS as u8 {
+        let b = bit(db);
+        let took = if exclusive & b != 0 {
+            l.lock(db).try_exclusive()
+        } else if shared & b != 0 {
+            l.lock(db).try_shared()
+        } else {
+            continue;
+        };
+        if !took {
+            release(locks);
+            return None;
+        }
+        HELD.set(HELD.get().map(|h| {
+            h.union(Plan {
+                shared: shared & b,
+                exclusive: exclusive & b,
+            })
+        }));
+    }
+    Some(Held { locks })
+}
+
 /// Hold database `db` shared if that needs no wait: for the dispatcher's
 /// background work (the expiry sweep, snapshots, a migration's sweep), which
 /// skips a database a script or transaction holds and comes back to it next

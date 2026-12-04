@@ -13,12 +13,11 @@
 
 use allocator_api2::alloc::Allocator;
 
-use super::deque::Deque;
 use super::dict::{Dict, Seed};
 use super::encoding::{self, Enc, Limits, SetBuilder, SetView};
 use super::keyspace::{Entry, Keyspace};
 use super::lru::{self, Tracking};
-use super::zset::ZSet;
+use super::pack::{Fields, Items, Members, Sorted};
 use super::{Bytes, KeyKind, bytes_in, fast_random, parse_stored_int, random_picks, range_bounds};
 use crate::commands::{ExpireCond, GetExExpiry, KeyDump, LexBound, Response, ScoreBound};
 use crate::longdouble::{LongDouble, increment};
@@ -90,13 +89,13 @@ fn clear_ttl<A: Allocator + Clone>(ttls: &mut Ttls<A>, field: &[u8]) -> bool {
 
 /// Remove a hash's field, and its deadline with it.
 fn hash_remove<A: Allocator + Clone>(
-    h: &mut Dict<Bytes<A>, A>,
+    h: &mut Fields<A>,
     enc: Enc,
     ttls: &mut Ttls<A>,
     field: &[u8],
 ) -> bool {
     clear_ttl(ttls, field);
-    remove_in(h, enc, field).is_some()
+    h.remove(field, enc == Enc::Listpack)
 }
 
 /// Whether the hash's `field` is past its deadline: still there, but hidden
@@ -113,7 +112,7 @@ fn now_ms() -> i64 {
 /// Remove every field of the hash whose deadline has passed at `now_ms`;
 /// how many went.
 fn reap_fields<A: Allocator + Clone>(
-    h: &mut Dict<Bytes<A>, A>,
+    h: &mut Fields<A>,
     enc: Enc,
     ttls: &mut Ttls<A>,
     now_ms: i64,
@@ -129,7 +128,7 @@ fn reap_fields<A: Allocator + Clone>(
             .collect();
     for f in &due {
         t.at.remove(f);
-        remove_in(h, enc, f);
+        h.remove(f, enc == Enc::Listpack);
     }
     t.soonest = t.at.values().copied().min().unwrap_or(i64::MAX);
     if t.at.is_empty() {
@@ -141,20 +140,22 @@ fn reap_fields<A: Allocator + Clone>(
 /// A hash as the field-TTL commands reach it: its fields, its encoding and
 /// its fields' deadlines.
 struct HashRef<'a, A: Allocator + Clone> {
-    h: &'a mut Dict<Bytes<A>, A>,
+    h: &'a mut Fields<A>,
     enc: &'a mut Enc,
     ttls: &'a mut Ttls<A>,
 }
 
 pub enum Value<A: Allocator + Clone> {
     Str(Bytes<A>),
-    List(Deque<Bytes<A>, A>),
+    /// Packed while small (`pack.rs`), as a listpack is.
+    List(Items<A>),
     /// A hash, a set and a sorted set carry the encoding Redis would have
-    /// given them (`encoding.rs`), which decides their order. A hash also
-    /// carries its fields' deadlines, when it has any.
-    Hash(Dict<Bytes<A>, A>, Enc, Ttls<A>),
-    Set(Dict<(), A>, Enc),
-    Zset(ZSet<A>, Enc),
+    /// given them (`encoding.rs`), which decides their order and whether
+    /// they are packed (`pack.rs`). A hash also carries its fields'
+    /// deadlines, when it has any.
+    Hash(Fields<A>, Enc, Ttls<A>),
+    Set(Members<A>, Enc),
+    Zset(Sorted<A>, Enc),
     /// A stream's serialised value — see `stream.rs`.
     Stream(Bytes<A>),
 }
@@ -335,7 +336,7 @@ macro_rules! typed_enc {
 /// A set as the set operations read it: its members in its own order — an
 /// intset's sorted — and its encoding.
 struct MemSet<'a, A: Allocator + Clone> {
-    d: &'a Dict<(), A>,
+    d: &'a Members<A>,
     enc: Enc,
 }
 
@@ -354,7 +355,7 @@ impl<A: Allocator + Clone> SetView for MemSet<'_, A> {
 }
 
 /// A set's members in the order its encoding keeps them.
-fn set_order<A: Allocator + Clone>(d: &Dict<(), A>, enc: Enc) -> Vec<&[u8]> {
+fn set_order<A: Allocator + Clone>(d: &Members<A>, enc: Enc) -> Vec<&[u8]> {
     let mut out: Vec<&[u8]> = d.keys().collect();
     if enc == Enc::Intset {
         encoding::sort_ints(&mut out, |m| m);
@@ -362,32 +363,29 @@ fn set_order<A: Allocator + Clone>(d: &Dict<(), A>, enc: Enc) -> Vec<&[u8]> {
     out
 }
 
-/// Remove `key` from a collection the way its encoding does: in place for a
-/// listpack, so the rest keep their order.
-fn remove_in<V, A: Allocator + Clone>(d: &mut Dict<V, A>, enc: Enc, key: &[u8]) -> Option<V> {
-    if enc == Enc::Listpack {
-        d.remove_ordered(key)
-    } else {
-        d.remove(key)
-    }
-}
-
 /// The longest member of a set, as text: what an intset converting to a
 /// listpack measures.
-fn widest<A: Allocator + Clone>(d: &Dict<(), A>) -> usize {
+fn widest<A: Allocator + Clone>(d: &Members<A>) -> usize {
     d.keys().map(<[u8]>::len).max().unwrap_or(0)
 }
 
 /// Add `m`, known to be absent, to a set, converting it first as Redis
 /// would. An intset becoming anything else is put in its sorted order, which
-/// a listpack then keeps.
-fn set_insert<A: Allocator + Clone>(s: &mut Dict<(), A>, enc: &mut Enc, m: &[u8], l: &Limits) {
+/// a listpack then keeps; one becoming a hash table leaves its packing.
+fn set_insert<A: Allocator + Clone>(
+    s: &mut Members<A>,
+    enc: &mut Enc,
+    m: &[u8],
+    l: &Limits,
+    seed: Seed,
+) {
     let next = encoding::set_add(*enc, s.len(), m, || widest(s), l);
     if *enc == Enc::Intset && next != Enc::Intset {
-        s.sort_by_cached_key(|k, _| super::parse_stored_int(k).unwrap_or(0));
+        s.sort_by_cached_key(|k| super::parse_stored_int(k).unwrap_or(0));
     }
     *enc = next;
-    s.insert(m, ());
+    s.settle(next, seed);
+    s.insert_absent(m);
 }
 
 impl<A: Allocator + Clone> Db<A> {
@@ -580,10 +578,8 @@ impl<A: Allocator + Clone> Db<A> {
     typed!(string, string_mut, Str, Bytes<A>, |_, a| {
         Bytes::new_in(a)
     });
-    typed!(list, list_mut, List, Deque<Bytes<A>, A>, |_, a| {
-        Deque::new_in(a)
-    });
-    fn hash(&mut self, key: &[u8]) -> Option<&mut Dict<Bytes<A>, A>> {
+    typed!(list, list_mut, List, Items<A>, |_, a| Items::new_in(a));
+    fn hash(&mut self, key: &[u8]) -> Option<&mut Fields<A>> {
         self.hash_ref(key).map(|r| r.h)
     }
 
@@ -597,22 +593,22 @@ impl<A: Allocator + Clone> Db<A> {
     /// The hash at `key`, created in the encoding `enc` gives when there is
     /// none — and whether it was.
     fn hash_make(&mut self, key: &[u8], enc: impl FnOnce() -> Enc) -> Out<(HashRef<'_, A>, bool)> {
-        let (seed, alloc) = (self.seed, self.keys.alloc());
+        let alloc = self.keys.alloc();
         self.entry(key);
         let (e, created) = self.keys.get_or_insert_with(key, || {
-            Entry::new(
-                Value::Hash(Dict::new_in(seed, alloc), enc(), None),
-                0,
-                fresh(),
-            )
+            Entry::new(Value::Hash(Fields::new_in(alloc), enc(), None), 0, fresh())
         });
         match &mut e.value {
             Value::Hash(h, enc, ttls) => Ok((HashRef { h, enc, ttls }, created)),
             _ => Err(crate::commands::wrong_type()),
         }
     }
-    typed_enc!(set, set_enc, set_mut, Set, Dict<(), A>, Dict::new_in);
-    typed_enc!(zset, zset_enc, zset_mut, Zset, ZSet<A>, ZSet::new_in);
+    typed_enc!(set, set_enc, set_mut, Set, Members<A>, |_, a| {
+        Members::new_in(a)
+    });
+    typed_enc!(zset, zset_enc, zset_mut, Zset, Sorted<A>, |_, a| {
+        Sorted::new_in(a)
+    });
 
     /// The set at `key`, live at `now`, without touching it.
     fn peek_set(&self, key: &[u8], now: i64) -> Option<MemSet<'_, A>> {
@@ -730,22 +726,17 @@ impl<A: Allocator + Clone> Db<A> {
             KeyDump::String(v) => Value::Str(bytes_in(v, a)),
             KeyDump::Stream(v) => Value::Stream(bytes_in(v, a)),
             KeyDump::List(items) => {
-                let mut l = Deque::new_in(a.clone());
-                l.replace_with(items.iter().map(|v| bytes_in(v, a.clone())));
-                Value::List(l)
+                Value::List(Items::build(items.iter().map(Vec::as_slice), a.clone()))
             }
-            KeyDump::Set(items, enc) => {
-                let mut s = Dict::new_in(seed, a);
-                for m in items {
-                    s.insert(m, ());
-                }
-                Value::Set(s, *enc)
-            }
+            KeyDump::Set(items, enc) => Value::Set(
+                Members::build(items.iter().map(Vec::as_slice), *enc, seed, a),
+                *enc,
+            ),
             KeyDump::Hash(pairs, enc, at) => {
-                let mut h = Dict::new_in(seed, a.clone());
+                let fields = pairs.iter().map(|(f, v)| (f.as_slice(), v.as_slice()));
+                let h = Fields::build(fields, *enc, seed, a.clone());
                 let mut ttls: Ttls<A> = None;
-                for (i, (f, v)) in pairs.iter().enumerate() {
-                    h.insert(f, bytes_in(v, a.clone()));
+                for (i, (f, _)) in pairs.iter().enumerate() {
                     match at.get(i) {
                         Some(&t) if t > 0 => set_ttl(&mut ttls, seed, f, t, a.clone()),
                         _ => {}
@@ -754,11 +745,8 @@ impl<A: Allocator + Clone> Db<A> {
                 Value::Hash(h, *enc, ttls)
             }
             KeyDump::Zset(pairs, enc) => {
-                let mut z = ZSet::new_in(seed, a);
-                for (m, s) in pairs {
-                    z.insert(m, *s);
-                }
-                Value::Zset(z, *enc)
+                let entries = pairs.iter().map(|(m, s)| (m.as_slice(), *s));
+                Value::Zset(Sorted::build(entries, *enc, seed, a), *enc)
             }
         };
         // A new object, as `rdbLoadObject` makes one: a fresh access field.
@@ -901,10 +889,12 @@ impl<A: Allocator + Clone> Db<A> {
         if members.is_empty() {
             return 0;
         }
-        let mut s = Dict::new_in(self.seed, self.keys.alloc());
-        for m in &members {
-            s.insert(m, ());
-        }
+        let s = Members::build(
+            members.iter().map(Vec::as_slice),
+            enc,
+            self.seed,
+            self.keys.alloc(),
+        );
         let n = s.len() as i64;
         self.put(dst, Value::Set(s, enc), 0);
         n
@@ -913,7 +903,7 @@ impl<A: Allocator + Clone> Db<A> {
     /// Entries of a sorted set over a rank window, high end first under `rev`,
     /// with `LIMIT offset count` applied.
     fn zwindow(
-        z: &ZSet<A>,
+        z: &Sorted<A>,
         start: usize,
         end: usize,
         rev: bool,
@@ -941,7 +931,7 @@ impl<A: Allocator + Clone> Db<A> {
             .collect()
     }
 
-    fn zremove(&mut self, key: &[u8], range: impl FnOnce(&ZSet<A>) -> (usize, usize)) -> i64 {
+    fn zremove(&mut self, key: &[u8], range: impl FnOnce(&Sorted<A>) -> (usize, usize)) -> i64 {
         let Some(z) = self.zset(key) else { return 0 };
         let (start, end) = range(z);
         let n = if end > start {
@@ -1302,7 +1292,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         Ok(self
             .hash_ref(key)
             .filter(|r| !past(r.ttls, field, now))
-            .and_then(|r| r.h.get(field).map(|v| v.to_vec())))
+            .and_then(|r| r.h.get(field).map(<[u8]>::to_vec)))
     }
 
     fn hmget(&mut self, key: &[u8], fields: &[Vec<u8>]) -> Out<Vec<Option<Vec<u8>>>> {
@@ -1314,7 +1304,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
                 r.as_ref()
                     .filter(|r| !past(r.ttls, f, now))
                     .and_then(|r| r.h.get(f))
-                    .map(|v| v.to_vec())
+                    .map(<[u8]>::to_vec)
             })
             .collect())
     }
@@ -1384,28 +1374,31 @@ impl<A: Allocator + Clone> Store for Db<A> {
     /// `HASH_SET_KEEP_EXPIRY`); one past it is written over as a new field.
     fn hset(&mut self, key: &[u8], pairs: &[(Vec<u8>, Vec<u8>)], named: usize) -> Out<i64> {
         let l = Limits::current();
-        let a = self.keys.alloc();
+        let seed = self.seed;
         let now = now_ms();
         let (r, _) = self.hash_make(key, || Enc::Listpack)?;
         let lens = pairs.iter().flat_map(|(f, v)| [f.len(), v.len()]);
         *r.enc = encoding::hash_presize(*r.enc, named, lens, &l);
+        r.h.settle(*r.enc, seed);
+        r.h.reserve(pairs.iter().map(|(f, v)| f.len() + v.len() + 2).sum());
         let (mut added, mut over) = (0, 0);
         for (f, v) in pairs {
             let was_past = past(r.ttls, f, now);
-            if r.h.insert(f, bytes_in(v, a.clone())).is_none() || was_past {
+            if r.h.insert(f, v) || was_past {
                 added += 1;
             }
             over += usize::from(was_past);
             clear_ttl(r.ttls, f);
         }
         *r.enc = encoding::hash_grown(*r.enc, r.h.len(), &l);
+        r.h.settle(*r.enc, seed);
         crate::hfe::overwrote(key, over);
         Ok(added)
     }
 
     fn hsetnx(&mut self, key: &[u8], field: &[u8], value: &[u8]) -> Out<bool> {
         let l = Limits::current();
-        let a = self.keys.alloc();
+        let seed = self.seed;
         let now = now_ms();
         let (r, _) = self.hash_make(key, || Enc::Listpack)?;
         let was_past = past(r.ttls, field, now);
@@ -1413,9 +1406,10 @@ impl<A: Allocator + Clone> Store for Db<A> {
             return Ok(false);
         }
         *r.enc = encoding::hash_presize(*r.enc, 1, [field.len(), value.len()], &l);
-        r.h.insert(field, bytes_in(value, a));
+        r.h.insert(field, value);
         clear_ttl(r.ttls, field);
         *r.enc = encoding::hash_grown(*r.enc, r.h.len(), &l);
+        r.h.settle(*r.enc, seed);
         crate::hfe::overwrote(key, usize::from(was_past));
         Ok(true)
     }
@@ -1517,15 +1511,15 @@ impl<A: Allocator + Clone> Store for Db<A> {
     /// counts from 0, as a new field, and loses it.
     fn hincrby(&mut self, key: &[u8], field: &[u8], delta: i64) -> Out<Num<i64>> {
         let l = Limits::current();
-        let a = self.keys.alloc();
+        let seed = self.seed;
         let now = now_ms();
         let (HashRef { h, enc, ttls }, _) = self.hash_make(key, || Enc::Listpack)?;
         let was_past = past(ttls, field, now);
-        let (v, _) = h.get_or_insert_with(field, || bytes_in(b"0", a));
-        let current = if was_past {
-            Some(0)
-        } else {
-            parse_stored_int(v)
+        // A field that is not there counts from 0, as one past its deadline
+        // does.
+        let current = match h.get(field) {
+            Some(v) if !was_past => parse_stored_int(v),
+            _ => Some(0),
         };
         let Some(current) = current else {
             return Ok(Num::NotNumber);
@@ -1534,38 +1528,39 @@ impl<A: Allocator + Clone> Store for Db<A> {
             return Ok(Num::Overflow);
         };
         let text = n.to_string();
-        v.clear();
-        v.extend_from_slice(text.as_bytes());
+        h.insert(field, text.as_bytes());
         if was_past {
             clear_ttl(ttls, field);
         }
         // `hashTypeSet`: the field and the value it now holds are measured.
         *enc = encoding::hash_presize(*enc, 0, [field.len(), text.len()], &l);
         *enc = encoding::hash_grown(*enc, h.len(), &l);
+        h.settle(*enc, seed);
         crate::hfe::overwrote(key, usize::from(was_past));
         Ok(Num::Value(n))
     }
 
     fn hincrbyfloat(&mut self, key: &[u8], field: &[u8], delta: LongDouble) -> Out<Num<String>> {
         let l = Limits::current();
-        let a = self.keys.alloc();
+        let seed = self.seed;
         let now = now_ms();
         let (HashRef { h, enc, ttls }, _) = self.hash_make(key, || Enc::Listpack)?;
         let was_past = past(ttls, field, now);
         let current = if was_past { None } else { h.get(field) };
-        let text = match increment(current.map(|v| &v[..]), delta) {
+        let text = match increment(current, delta) {
             Num::Value(text) => text,
             refused => {
                 self.tidy(key);
                 return Ok(refused);
             }
         };
-        h.insert(field, bytes_in(text.as_bytes(), a));
+        h.insert(field, text.as_bytes());
         if was_past {
             clear_ttl(ttls, field);
         }
         *enc = encoding::hash_presize(*enc, 0, [field.len(), text.len()], &l);
         *enc = encoding::hash_grown(*enc, h.len(), &l);
+        h.settle(*enc, seed);
         crate::hfe::overwrote(key, usize::from(was_past));
         Ok(Num::Value(text))
     }
@@ -1575,8 +1570,10 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     fn zset_to_skiplist(&mut self, key: &[u8]) -> Out<()> {
-        if let Some((_, enc)) = self.zset_enc(key) {
+        let seed = self.seed;
+        if let Some((z, enc)) = self.zset_enc(key) {
             *enc = Enc::Skiplist;
+            z.settle(Enc::Skiplist, seed);
         }
         Ok(())
     }
@@ -1588,15 +1585,18 @@ impl<A: Allocator + Clone> Store for Db<A> {
             return Ok(0);
         };
         let l = Limits::current();
+        let seed = self.seed;
         let (s, enc, created) =
             self.set_mut(key, || encoding::set_create(first, members.len(), &l))?;
         if !created {
             *enc = encoding::set_presize(*enc, members.len(), &l);
         }
+        s.settle(*enc, seed);
+        s.reserve(members.iter().map(|m| m.len() + 1).sum());
         let mut added = 0;
         for m in members {
             if !s.contains(m) {
-                set_insert(s, enc, m, &l);
+                set_insert(s, enc, m, &l, seed);
                 added += 1;
             }
         }
@@ -1610,7 +1610,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let enc = *enc;
         let n = members
             .iter()
-            .filter(|m| remove_in(s, enc, m).is_some())
+            .filter(|m| s.remove(m, enc == Enc::Listpack))
             .count();
         self.tidy(key);
         Ok(n as i64)
@@ -1643,7 +1643,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
                 out = vecs(set_order(s, *enc).into_iter());
                 0
             }
-            Some((s, _)) => s.scan(cursor, count, |m, _| out.push(m.to_vec())),
+            Some((s, _)) => s.scan(cursor, count, |m| out.push(m.to_vec())),
         };
         Ok((next, out))
     }
@@ -1659,6 +1659,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
     /// set Redis rebuilds from what remains, which can be a listpack again.
     fn spop(&mut self, key: &[u8], n: i64) -> Out<Vec<Vec<u8>>> {
         let l = Limits::current();
+        let seed = self.seed;
         let n = n.max(0) as usize;
         let Some((s, enc)) = self.set_enc(key) else {
             return Ok(Vec::new());
@@ -1681,7 +1682,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         }
         let mut out: Vec<Vec<u8>> = picks
             .iter()
-            .filter_map(|&i| s.at(i).map(|(m, _)| m.to_vec()))
+            .filter_map(|&i| s.at(i).map(<[u8]>::to_vec))
             .collect();
         if *enc == Enc::Intset && most {
             encoding::sort_ints(&mut out, |m| m);
@@ -1693,7 +1694,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
             }
         } else {
             for m in &out {
-                s.remove(m);
+                s.remove(m, false);
             }
         }
         if *enc == Enc::Hashtable && most {
@@ -1702,6 +1703,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
                 rebuilt.add(m);
             }
             *enc = rebuilt.enc();
+            s.settle(*enc, seed);
         }
         Ok(out)
     }
@@ -1723,24 +1725,26 @@ impl<A: Allocator + Clone> Store for Db<A> {
         }
         Ok(picks
             .into_iter()
-            .filter_map(|i| s.at(i).map(|(m, _)| m.to_vec()))
+            .filter_map(|i| s.at(i).map(<[u8]>::to_vec))
             .collect())
     }
 
     fn smove(&mut self, src: &[u8], dst: &[u8], member: &[u8]) -> Out<(bool, bool)> {
         let removed = self
             .set_enc(src)
-            .is_some_and(|(s, enc)| remove_in(s, *enc, member).is_some());
+            .is_some_and(|(s, enc)| s.remove(member, *enc == Enc::Listpack));
         if !removed {
             return Ok((false, false));
         }
         self.tidy(src);
         let l = Limits::current();
+        let seed = self.seed;
         let (s, enc, _) = self.set_mut(dst, || encoding::set_create(member, 1, &l))?;
         if s.contains(member) {
             return Ok((true, false));
         }
-        set_insert(s, enc, member, &l);
+        s.settle(*enc, seed);
+        set_insert(s, enc, member, &l, seed);
         Ok((true, true))
     }
 
@@ -1785,18 +1789,21 @@ impl<A: Allocator + Clone> Store for Db<A> {
             return Ok((0, 0));
         }
         let l = Limits::current();
+        let seed = self.seed;
         let first = pairs.first().map_or(0, |(_, m)| m.len());
         let (z, enc, created) =
             self.zset_mut(key, || encoding::zset_create(pairs.len(), first, &l))?;
         if !created {
             *enc = encoding::zset_presize(*enc, pairs.len(), &l);
         }
+        z.settle(*enc, seed);
         let (mut added, mut changed) = (0, 0);
         for (score, member) in pairs {
             match z.score(member) {
                 None if o.xx => {}
                 None => {
                     *enc = encoding::zset_add(*enc, z.len(), member.len(), &l);
+                    z.settle(*enc, seed);
                     z.insert(member, *score);
                     added += 1;
                     changed += 1;
@@ -1839,10 +1846,12 @@ impl<A: Allocator + Clone> Store for Db<A> {
             }
         };
         let l = Limits::current();
+        let seed = self.seed;
         let (z, enc, _) = self.zset_mut(key, || encoding::zset_create(1, member.len(), &l))?;
         if old.is_none() {
             *enc = encoding::zset_add(*enc, z.len(), member.len(), &l);
         }
+        z.settle(*enc, seed);
         z.insert(member, new);
         Ok(Incr::Score(new))
     }
@@ -2041,14 +2050,12 @@ impl<A: Allocator + Clone> Store for Db<A> {
         if only_existing && self.list(key).is_none() {
             return Ok(0);
         }
-        let a = self.keys.alloc();
         let l = self.list_mut(key)?;
         for v in values {
-            let b = bytes_in(v, a.clone());
             if left {
-                l.push_front(b)
+                l.push_front(v)
             } else {
-                l.push_back(b)
+                l.push_back(v)
             }
         }
         Ok(l.len() as i64)
@@ -2061,7 +2068,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let mut out = Vec::new();
         for _ in 0..n.max(0) {
             match if left { l.pop_front() } else { l.pop_back() } {
-                Some(v) => out.push(v.to_vec()),
+                Some(v) => out.push(v),
                 None => break,
             }
         }
@@ -2083,7 +2090,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         Ok(l.iter()
             .skip(s)
             .take(e - s + 1)
-            .map(|v| v.to_vec())
+            .map(<[u8]>::to_vec)
             .collect())
     }
 
@@ -2093,30 +2100,27 @@ impl<A: Allocator + Clone> Store for Db<A> {
         };
         Ok(Self::list_index(l.len(), index)
             .and_then(|i| l.get(i))
-            .map(|v| v.to_vec()))
+            .map(<[u8]>::to_vec))
     }
 
     fn lset(&mut self, key: &[u8], index: i64, value: &[u8]) -> Out<LSet> {
-        let a = self.keys.alloc();
         let Some(l) = self.list(key) else {
             return Ok(LSet::NoKey);
         };
-        let Some(slot) = Self::list_index(l.len(), index).and_then(|i| l.get_mut(i)) else {
-            return Ok(LSet::OutOfRange);
-        };
-        *slot = bytes_in(value, a);
-        Ok(LSet::Done)
+        Ok(match Self::list_index(l.len(), index) {
+            Some(i) if l.set(i, value) => LSet::Done,
+            _ => LSet::OutOfRange,
+        })
     }
 
     fn linsert(&mut self, key: &[u8], before: bool, pivot: &[u8], value: &[u8]) -> Out<i64> {
-        let a = self.keys.alloc();
         let Some(l) = self.list(key) else {
             return Ok(0);
         };
-        let Some(at) = l.iter().position(|v| v.as_slice() == pivot) else {
+        let Some(at) = l.iter().position(|v| v == pivot) else {
             return Ok(-1);
         };
-        l.insert(if before { at } else { at + 1 }, bytes_in(value, a));
+        l.insert(if before { at } else { at + 1 }, value);
         Ok(l.len() as i64)
     }
 
@@ -2127,7 +2131,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let matches: Vec<usize> = l
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.as_slice() == value)
+            .filter(|(_, v)| *v == value)
             .map(|(i, _)| i)
             .collect();
         let limit = if count == 0 {
@@ -2175,17 +2179,16 @@ impl<A: Allocator + Clone> Store for Db<A> {
         }) else {
             return Ok(None);
         };
-        let out = v.to_vec();
         // Pushed before the source is tidied: onto itself, a one-element list
         // must come back round rather than be dropped and lose its TTL.
         let d = self.list_mut(dst)?;
         if dst_left {
-            d.push_front(v)
+            d.push_front(&v)
         } else {
-            d.push_back(v)
+            d.push_back(&v)
         }
         self.tidy(src);
-        Ok(Some(out))
+        Ok(Some(v))
     }
 
     fn lpos(
@@ -2199,7 +2202,10 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let Some(l) = self.list(key) else {
             return Ok(Vec::new());
         };
-        let len = l.len();
+        // Read once, then indexed from either end: a packed list has no
+        // index, and reading it per position would be quadratic.
+        let all: Vec<&[u8]> = l.iter().collect();
+        let len = all.len();
         let want = match count {
             None => 1,
             Some(0) => usize::MAX,
@@ -2218,7 +2224,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let mut skip = rank.unsigned_abs().saturating_sub(1);
         let mut out = Vec::new();
         for i in order {
-            if l.get(i).is_some_and(|v| v.as_slice() == element) {
+            if all.get(i).is_some_and(|v| *v == element) {
                 if skip > 0 {
                     skip -= 1;
                     continue;
@@ -2620,13 +2626,17 @@ mod tests {
         }
     }
 
-    /// Field TTLs live in a box a hash without them leaves empty, which fits
-    /// in the room a sorted set already takes: a value and a key cost what
-    /// they did before field TTLs (104 and 120 bytes).
+    /// Every key pays for the widest kind of value, so the wide ones are
+    /// boxed (a sorted set, a hash or set past its packing) and field TTLs
+    /// live in a box a hash without them leaves empty. A value is a packed
+    /// hash's buffer, its encoding and that empty box. It was 104 bytes, and
+    /// a key 120, before the boxing; a change that widens them shows here.
     #[test]
-    fn a_hash_without_field_ttls_costs_what_it_did() {
-        assert_eq!(std::mem::size_of::<Value<Global>>(), 104);
-        assert_eq!(std::mem::size_of::<Entry<Global>>(), 120);
+    fn a_value_is_as_narrow_as_a_packed_hash() {
+        assert_eq!(std::mem::size_of::<Fields<Global>>(), 32);
+        assert_eq!(std::mem::size_of::<Members<Global>>(), 32);
+        assert_eq!(std::mem::size_of::<Value<Global>>(), 56);
+        assert_eq!(std::mem::size_of::<Entry<Global>>(), 72);
     }
 
     #[test]

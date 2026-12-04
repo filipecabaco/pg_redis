@@ -12,14 +12,16 @@ use std::cmp::Ordering;
 use allocator_api2::alloc::Allocator;
 use allocator_api2::vec::Vec;
 
+use super::dict::Key;
 use super::dict::{Dict, Seed};
-use super::{Bytes, bytes_in};
 use crate::commands::{LexBound, ScoreBound};
 
 /// A block splits past twice this many entries.
 const BLOCK: usize = 128;
 
-type Block<A> = Vec<(f64, Bytes<A>), A>;
+/// A member is a [`Key`]: one of up to 22 bytes lives in the entry, with no
+/// allocation of its own.
+type Block<A> = Vec<(f64, Key<A>), A>;
 
 /// A block of the order and its slot in the Fenwick tree over the blocks'
 /// lengths. The slot lives beside the block rather than in a `Vec` of its
@@ -46,7 +48,7 @@ pub struct ZSet<A: Allocator + Clone> {
 /// Where an entry about to be linked goes, with what it needs allocated
 /// already: linking it then allocates nothing that could fail half-way.
 struct Slot<A: Allocator + Clone> {
-    entry: (f64, Bytes<A>),
+    entry: (f64, Key<A>),
     bi: usize,
     off: usize,
     /// The first block, for an empty sorted set.
@@ -258,7 +260,7 @@ impl<A: Allocator + Clone> ZSet<A> {
     }
 
     fn prepare(&mut self, score: f64, member: &[u8]) -> Slot<A> {
-        let entry = (score, bytes_in(member, self.alloc()));
+        let entry = (score, Key::new_in(member, self.alloc()));
         // A split adds a block.
         self.blocks.reserve(1);
         if self.blocks.is_empty() {
@@ -354,7 +356,7 @@ impl<A: Allocator + Clone> ZSet<A> {
     /// Entries from rank `end - 1` downward, `end` entries in all.
     pub fn iter_rev_from(&self, end: usize) -> impl Iterator<Item = (&[u8], f64)> {
         let (bi, off) = self.locate(end.min(self.len()));
-        let head: &[(f64, Bytes<A>)] = self.blocks.get(bi).map_or(&[], |n| &n.entries[..off]);
+        let head: &[(f64, Key<A>)] = self.blocks.get(bi).map_or(&[], |n| &n.entries[..off]);
         head.iter()
             .rev()
             .chain(

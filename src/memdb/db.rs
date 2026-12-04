@@ -146,7 +146,16 @@ struct HashRef<'a, A: Allocator + Clone> {
 }
 
 pub enum Value<A: Allocator + Clone> {
+    /// A string past [`SHORT`] bytes, or one being written in place.
     Str(Bytes<A>),
+    /// A string of up to [`SHORT`] bytes, held in the value itself.
+    Short {
+        len: u8,
+        buf: [u8; SHORT],
+    },
+    /// A string that is an integer in its canonical spelling, held as the
+    /// number: Redis's `int` encoding. `INCR` works on it in place.
+    Int(i64),
     /// Packed while small (`pack.rs`), as a listpack is.
     List(Items<A>),
     /// A hash, a set and a sorted set carry the encoding Redis would have
@@ -160,10 +169,45 @@ pub enum Value<A: Allocator + Clone> {
     Stream(Bytes<A>),
 }
 
+/// The longest string a key's value holds in place, as Redis embeds one of
+/// up to 44 bytes in its object (`embstr`): what fills the value to its 48
+/// bytes, so a short string costs no allocation.
+pub const SHORT: usize = 46;
+
 impl<A: Allocator + Clone> Value<A> {
+    /// A string value, in the narrowest form that gives back exactly these
+    /// bytes: an integer as Redis would store it as one (its canonical
+    /// spelling only, so `007` and `+1` stay text), a short string in place,
+    /// a longer one in an allocation.
+    pub fn string(s: &[u8], alloc: A) -> Self {
+        if let Some(n) = parse_stored_int(s) {
+            return Value::Int(n);
+        }
+        if s.len() <= SHORT {
+            let mut buf = [0; SHORT];
+            buf[..s.len()].copy_from_slice(s);
+            return Value::Short {
+                len: s.len() as u8,
+                buf,
+            };
+        }
+        Value::Str(bytes_in(s, alloc))
+    }
+
+    /// A string value's bytes; `None` for any other kind.
+    pub fn str_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        match self {
+            Value::Str(v) => Some(Cow::Borrowed(v)),
+            Value::Short { len, buf } => Some(Cow::Borrowed(&buf[..*len as usize])),
+            Value::Int(n) => Some(Cow::Owned(n.to_string().into_bytes())),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> KeyKind {
         match self {
-            Value::Str(_) => KeyKind::String,
+            Value::Str(_) | Value::Short { .. } | Value::Int(_) => KeyKind::String,
             Value::List(_) => KeyKind::List,
             Value::Hash(..) => KeyKind::Hash,
             Value::Set(..) => KeyKind::Set,
@@ -179,7 +223,7 @@ impl<A: Allocator + Clone> Value<A> {
             Value::Hash(h, ..) => h.is_empty(),
             Value::Set(s, _) => s.is_empty(),
             Value::Zset(z, _) => z.is_empty(),
-            Value::Str(_) | Value::Stream(_) => false,
+            Value::Str(_) | Value::Short { .. } | Value::Int(_) | Value::Stream(_) => false,
         }
     }
 }
@@ -538,8 +582,8 @@ impl<A: Allocator + Clone> Db<A> {
     pub fn access_of(&mut self, key: &[u8]) -> Option<(u32, Option<i64>)> {
         let e = self.lookup(key)?;
         let int = match &e.value {
-            Value::Str(v) => parse_stored_int(v),
-            _ => None,
+            Value::Int(n) => Some(*n),
+            v => v.str_bytes().and_then(|b| parse_stored_int(&b)),
         };
         Some((e.lru, int))
     }
@@ -560,8 +604,58 @@ impl<A: Allocator + Clone> Db<A> {
     }
 
     fn put_str(&mut self, key: &[u8], value: &[u8], deadline: i64) {
-        let v = self.bytes(value);
-        self.put(key, Value::Str(v), deadline);
+        let v = Value::string(value, self.keys.alloc());
+        self.put(key, v, deadline);
+    }
+
+    /// A string key's bytes, copied out; `None` for a key that is not there
+    /// or not a string.
+    fn string(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.entry(key)?
+            .value
+            .str_bytes()
+            .map(std::borrow::Cow::into_owned)
+    }
+
+    /// The string at `key` as a buffer to write in place, created empty when
+    /// there is none; `WRONGTYPE` for another type. A string held in the
+    /// value or as a number is widened into a buffer first, and
+    /// [`Db::settle_str`] narrows it again once the write is done.
+    fn string_mut(&mut self, key: &[u8]) -> Out<&mut Bytes<A>> {
+        let alloc = self.keys.alloc();
+        self.entry(key);
+        let (e, _) = self.keys.get_or_insert_with(key, || {
+            Entry::new(Value::Str(Bytes::new_in(alloc.clone())), 0, fresh())
+        });
+        let widened = match &e.value {
+            Value::Short { .. } | Value::Int(_) => e.value.str_bytes().map(|b| bytes_in(&b, alloc)),
+            _ => None,
+        };
+        if let Some(b) = widened {
+            e.value = Value::Str(b);
+        }
+        match &mut e.value {
+            Value::Str(v) => Ok(v),
+            _ => Err(crate::commands::wrong_type()),
+        }
+    }
+
+    /// After a write in place: the string at `key` back in its narrowest
+    /// form, a number or held in the value, when it now fits one.
+    fn settle_str(&mut self, key: &[u8]) {
+        let alloc = self.keys.alloc();
+        let Some(e) = self.keys.get_mut(key) else {
+            return;
+        };
+        let narrowed = match &e.value {
+            Value::Str(v) if v.len() <= SHORT || parse_stored_int(v).is_some() => {
+                Some(Value::string(v, alloc))
+            }
+            _ => None,
+        };
+        if let Some(n) = narrowed {
+            e.value = n;
+        }
     }
 
     /// Drop `key` if its collection has emptied.
@@ -575,9 +669,6 @@ impl<A: Allocator + Clone> Db<A> {
         }
     }
 
-    typed!(string, string_mut, Str, Bytes<A>, |_, a| {
-        Bytes::new_in(a)
-    });
     typed!(list, list_mut, List, Items<A>, |_, a| Items::new_in(a));
     fn hash(&mut self, key: &[u8]) -> Option<&mut Fields<A>> {
         self.hash_ref(key).map(|r| r.h)
@@ -648,7 +739,9 @@ impl<A: Allocator + Clone> Db<A> {
             };
             let elements = match &e.value {
                 _ if !elements => Vec::new(),
-                Value::Str(v) => vec![one(None, v, None)],
+                Value::Str(_) | Value::Short { .. } | Value::Int(_) => {
+                    vec![one(None, &e.value.str_bytes().unwrap_or_default(), None)]
+                }
                 Value::List(l) => l.iter().map(|v| one(None, v, None)).collect(),
                 // A field past its deadline is hidden, as every read hides it.
                 Value::Hash(h, _, ttls) => h
@@ -698,7 +791,9 @@ impl<A: Allocator + Clone> Db<A> {
     pub fn dump(&mut self, key: &[u8]) -> Option<(KeyDump, i64)> {
         let e = self.entry(key)?;
         let dump = match &e.value {
-            Value::Str(v) => KeyDump::String(v.to_vec()),
+            Value::Str(_) | Value::Short { .. } | Value::Int(_) => {
+                KeyDump::String(e.value.str_bytes().unwrap_or_default().into_owned())
+            }
             Value::Stream(v) => KeyDump::Stream(v.to_vec()),
             Value::List(l) => KeyDump::List(l.iter().map(|v| v.to_vec()).collect()),
             Value::Set(s, enc) => KeyDump::Set(vecs(set_order(s, *enc).into_iter()), *enc),
@@ -723,7 +818,7 @@ impl<A: Allocator + Clone> Db<A> {
     pub fn restore(&mut self, key: &[u8], dump: &KeyDump, deadline_us: i64) {
         let (seed, a) = (self.seed, self.keys.alloc());
         let value = match dump {
-            KeyDump::String(v) => Value::Str(bytes_in(v, a)),
+            KeyDump::String(v) => Value::string(v, a),
             KeyDump::Stream(v) => Value::Stream(bytes_in(v, a)),
             KeyDump::List(items) => {
                 Value::List(Items::build(items.iter().map(Vec::as_slice), a.clone()))
@@ -1106,7 +1201,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
     // ── strings ──
 
     fn get(&mut self, key: &[u8]) -> Out<Option<Vec<u8>>> {
-        Ok(self.string(key).map(|v| v.to_vec()))
+        Ok(self.string(key))
     }
 
     fn set(&mut self, key: &[u8], value: &[u8], a: &SetArgs) -> Out<SetDone> {
@@ -1115,7 +1210,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
             None => (false, 0, None),
             Some(e) => {
                 let old = match (&e.value, a.get) {
-                    (Value::Str(v), true) => Some(v.to_vec()),
+                    (v, true) => v.str_bytes().map(std::borrow::Cow::into_owned),
                     _ => None,
                 };
                 (true, e.deadline(), old)
@@ -1154,13 +1249,13 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     fn getset(&mut self, key: &[u8], value: &[u8]) -> Out<Option<Vec<u8>>> {
-        let old = self.string(key).map(|v| v.to_vec());
+        let old = self.string(key);
         self.put_str(key, value, 0);
         Ok(old)
     }
 
     fn getdel(&mut self, key: &[u8]) -> Out<Option<Vec<u8>>> {
-        let old = self.string(key).map(|v| v.to_vec());
+        let old = self.string(key);
         if old.is_some() {
             self.keys.remove(key);
         }
@@ -1168,7 +1263,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     fn getex(&mut self, key: &[u8], expiry: &GetExExpiry) -> Out<Option<Vec<u8>>> {
-        let Some(v) = self.string(key).map(|v| v.to_vec()) else {
+        let Some(v) = self.string(key) else {
             return Ok(None);
         };
         match *expiry {
@@ -1182,10 +1277,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
     }
 
     fn mget(&mut self, keys: &[Vec<u8>]) -> Out<Vec<Option<Vec<u8>>>> {
-        Ok(keys
-            .iter()
-            .map(|k| self.string(k).map(|v| v.to_vec()))
-            .collect())
+        Ok(keys.iter().map(|k| self.string(k)).collect())
     }
 
     fn mset(&mut self, pairs: &[(Vec<u8>, Vec<u8>)]) -> Out<()> {
@@ -1210,7 +1302,9 @@ impl<A: Allocator + Clone> Store for Db<A> {
             return Err(too_large());
         }
         v.extend_from_slice(value);
-        Ok(v.len() as i64)
+        let n = v.len() as i64;
+        self.settle_str(key);
+        Ok(n)
     }
 
     fn strlen(&mut self, key: &[u8]) -> Out<i64> {
@@ -1225,16 +1319,21 @@ impl<A: Allocator + Clone> Store for Db<A> {
             v.resize(end, 0);
         }
         v[off..end].copy_from_slice(value);
-        Ok(v.len() as i64)
+        let n = v.len() as i64;
+        self.settle_str(key);
+        Ok(n)
     }
 
+    /// On the number itself when the string is held as one: no text is
+    /// parsed or written, and nothing is allocated.
     fn incrby(&mut self, key: &[u8], delta: i64) -> Out<Num<i64>> {
-        let existed = self.string(key).is_some();
-        let v = self.string_mut(key)?;
-        let current = if existed {
-            parse_stored_int(v)
-        } else {
-            Some(0)
+        let current = match self.entry(key).map(|e| &e.value) {
+            None => Some(0),
+            Some(Value::Int(n)) => Some(*n),
+            Some(v) => match v.str_bytes() {
+                Some(b) => parse_stored_int(&b),
+                None => return Err(crate::commands::wrong_type()),
+            },
         };
         let Some(current) = current else {
             return Ok(Num::NotNumber);
@@ -1242,8 +1341,10 @@ impl<A: Allocator + Clone> Store for Db<A> {
         let Some(n) = current.checked_add(delta) else {
             return Ok(Num::Overflow);
         };
-        v.clear();
-        v.extend_from_slice(n.to_string().as_bytes());
+        match self.keys.get_mut(key) {
+            Some(e) => e.value = Value::Int(n),
+            None => self.put(key, Value::Int(n), 0),
+        }
         Ok(Num::Value(n))
     }
 
@@ -1261,6 +1362,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         };
         v.clear();
         v.extend_from_slice(text.as_bytes());
+        self.settle_str(key);
         Ok(Num::Value(text))
     }
 
@@ -1278,6 +1380,7 @@ impl<A: Allocator + Clone> Store for Db<A> {
         } else {
             v[byte] &= !mask;
         }
+        self.settle_str(key);
         Ok((was, grows || was != on))
     }
 
@@ -2559,6 +2662,115 @@ mod tests {
         lru::set_access(lru::Access { touch, tracking });
     }
 
+    /// Which form a string key's value is held in.
+    fn form(d: &mut Db<Global>, key: &str) -> &'static str {
+        match &d.keys.get(key.as_bytes()).expect("the key").value {
+            Value::Int(_) => "int",
+            Value::Short { .. } => "short",
+            Value::Str(_) => "buffer",
+            _ => "not a string",
+        }
+    }
+
+    fn bulk(r: Response) -> Vec<u8> {
+        match r {
+            Response::BulkString(b) => b,
+            other => panic!("not a bulk string: {other:?}"),
+        }
+    }
+
+    /// A string is held as a number only when its bytes are the number's
+    /// canonical spelling, in the value when short, in a buffer otherwise;
+    /// every form gives back exactly the bytes written.
+    #[test]
+    fn a_string_is_held_in_its_narrowest_form_and_reads_back_exactly() {
+        let mut d = db();
+        let long = "x".repeat(SHORT + 1);
+        let edge = "y".repeat(SHORT);
+        for (value, want) in [
+            ("42", "int"),
+            ("-7", "int"),
+            ("0", "int"),
+            ("9223372036854775807", "int"),
+            ("-9223372036854775808", "int"),
+            // Not canonical, or not an i64: text, as Redis keeps them.
+            ("007", "short"),
+            ("+1", "short"),
+            ("-0", "short"),
+            (" 1", "short"),
+            ("9223372036854775808", "short"),
+            ("hello", "short"),
+            ("", "short"),
+            (edge.as_str(), "short"),
+            (long.as_str(), "buffer"),
+        ] {
+            let parts = vec![b"SET".to_vec(), b"k".to_vec(), value.as_bytes().to_vec()];
+            crate::store::run(&Command::parse(parts).unwrap(), &mut d);
+            assert_eq!(form(&mut d, "k"), want, "{value:?}");
+            assert_eq!(bulk(run(&mut d, "GET k")), value.as_bytes(), "{value:?}");
+            assert_eq!(
+                int(run(&mut d, "STRLEN k")),
+                value.len() as i64,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// INCR works on a number in place; writes in place widen the value and
+    /// narrow it again to what the result fits.
+    #[test]
+    fn writes_in_place_widen_and_narrow_a_string() {
+        let mut d = db();
+        run(&mut d, "SET n 10");
+        assert_eq!(int(run(&mut d, "INCRBY n 5")), 15);
+        assert_eq!(form(&mut d, "n"), "int");
+        run(&mut d, "SET n 007");
+        assert!(
+            matches!(run(&mut d, "INCR n"), Response::Error(e) if e.contains("not an integer"))
+        );
+        assert_eq!(form(&mut d, "n"), "short");
+        run(&mut d, "SET n 9223372036854775807");
+        assert!(
+            matches!(run(&mut d, "INCR n"), Response::Error(_)),
+            "overflow"
+        );
+        assert_eq!(bulk(run(&mut d, "GET n")), b"9223372036854775807");
+        // A missing key counts from 0 and is held as the number.
+        assert_eq!(int(run(&mut d, "INCR fresh")), 1);
+        assert_eq!(form(&mut d, "fresh"), "int");
+        // APPEND turns a number into text, and text into a number.
+        run(&mut d, "SET a 12");
+        assert_eq!(int(run(&mut d, "APPEND a 3")), 3);
+        assert_eq!(form(&mut d, "a"), "int");
+        assert_eq!(bulk(run(&mut d, "GET a")), b"123");
+        run(&mut d, "APPEND a x");
+        assert_eq!(form(&mut d, "a"), "short");
+        assert_eq!(bulk(run(&mut d, "GET a")), b"123x");
+        // Past SHORT it moves to a buffer, and back below it to the value.
+        let grow = "z".repeat(SHORT);
+        run(&mut d, &format!("APPEND a {grow}"));
+        assert_eq!(form(&mut d, "a"), "buffer");
+        run(&mut d, "SET r abc");
+        run(&mut d, "SETRANGE r 1 99");
+        assert_eq!(bulk(run(&mut d, "GET r")), b"a99");
+        assert_eq!(form(&mut d, "r"), "short");
+        run(&mut d, "SET r 1000");
+        run(&mut d, "SETRANGE r 0 2");
+        assert_eq!(bulk(run(&mut d, "GET r")), b"2000");
+        assert_eq!(form(&mut d, "r"), "int");
+        // INCRBYFLOAT writes text, held as a number when it is one.
+        run(&mut d, "SET f 1.5");
+        run(&mut d, "INCRBYFLOAT f 0.5");
+        assert_eq!(bulk(run(&mut d, "GET f")), b"2");
+        assert_eq!(form(&mut d, "f"), "int");
+        // A number survives DUMP and RESTORE as the same bytes and form.
+        run(&mut d, "SET big 123456");
+        let (dump, _) = d.dump(b"big").unwrap();
+        d.restore(b"copy", &dump, 0);
+        assert_eq!(form(&mut d, "copy"), "int");
+        assert_eq!(bulk(run(&mut d, "GET copy")), b"123456");
+    }
+
     #[test]
     fn lookups_touch_and_notouch_lookups_do_not() {
         let mut d = db();
@@ -2630,13 +2842,14 @@ mod tests {
     /// boxed (a sorted set, a hash or set past its packing) and field TTLs
     /// live in a box a hash without them leaves empty. A value is a packed
     /// hash's buffer, its encoding and that empty box. It was 104 bytes, and
-    /// a key 120, before the boxing; a change that widens them shows here.
+    /// a key 120, before the boxing (56 and 72 before a large list's `Deque`
+    /// was boxed too); a change that widens them shows here.
     #[test]
     fn a_value_is_as_narrow_as_a_packed_hash() {
         assert_eq!(std::mem::size_of::<Fields<Global>>(), 32);
         assert_eq!(std::mem::size_of::<Members<Global>>(), 32);
-        assert_eq!(std::mem::size_of::<Value<Global>>(), 56);
-        assert_eq!(std::mem::size_of::<Entry<Global>>(), 72);
+        assert_eq!(std::mem::size_of::<Value<Global>>(), 48);
+        assert_eq!(std::mem::size_of::<Entry<Global>>(), 64);
     }
 
     #[test]

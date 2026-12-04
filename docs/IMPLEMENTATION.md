@@ -536,9 +536,9 @@ list) is an ordinary insert.
 
 | Type | Structure |
 |---|---|
-| Keyspace, and a hash or set past its packing | `dict::Dict`: entries in a dense `Vec`, found through a hashbrown `HashTable` of positions. Dense storage gives a random entry in O(1) (for `RANDOMKEY`, `SRANDMEMBER`, `SPOP`, `HRANDFIELD`, `ZRANDMEMBER` and eviction sampling), and removal swaps the last entry into the hole. Keys hash with SipHash under a per-postmaster random key, so a client cannot aim keys at one bucket. |
+| Keyspace, and a hash or set past its packing | `dict::Dict`: entries in pages of 1,024, found through a hashbrown `HashTable` of positions ([Keys and values](#keys-and-values)). Dense storage gives a random entry in O(1) (for `RANDOMKEY`, `SRANDMEMBER`, `SPOP`, `HRANDFIELD`, `ZRANDMEMBER` and eviction sampling), and removal swaps the last entry into the hole. Keys hash with SipHash under a per-postmaster random key, so a client cannot aim keys at one bucket. |
 | A small hash, set, sorted set or list | `pack::Pack`: one buffer of elements, each its length then its bytes, in the collection's order ([Packed collections](#packed-collections)). |
-| List past one node | `deque::Deque`: two stacks back to back, the head reversed. Pushes and pops at either end are O(1) amortised, indexing is O(1). |
+| List past one node | `pack::Chain`: packed nodes of up to 8 KB, as Redis's quicklist. A push or pop at either end touches the node there; an index walks the nodes' counts, then one node; a write that takes a node past 8 KB splits it; `LTRIM` drops whole nodes from either end. |
 | Sorted set past its packing | `zset::ZSet`: a `Dict` from member to score beside the members in `(score, member)` order, kept as sorted blocks of up to 256, with a Fenwick tree of the blocks' lengths. A member or a score bound is a binary search over the blocks' last entries and then within one block, and a rank a descent of the tree, so `ZADD`, `ZREM`, `ZPOPMIN`, `ZPOPMAX`, `ZRANK` and a range by rank or score cost O(log n), as on Redis's skiplist. An insert or a removal moves at most one block. ([Pops and random members](#pops-and-random-members)) |
 
 Every collection is generic over its allocator (`allocator_api2`). The server
@@ -577,9 +577,10 @@ bytes) or the structure above.
   before.
 - **What it saves beside the data.** Every key pays for the widest value a
   key can hold, so the wide structures are boxed: the hash table of a large
-  hash or set, and the `ZSet` of a large sorted set. A `Value` went from 104
-  bytes to 56 and a keyspace `Entry` from 120 to 72, for every key, strings
-  included (`a_value_is_as_narrow_as_a_packed_hash` holds them there).
+  hash or set, the `ZSet` of a large sorted set and the node chain of a large
+  list. A `Value` went from 104 bytes to 48 and a keyspace `Entry` from 120
+  to 64, for every key, strings included
+  (`a_value_is_as_narrow_as_a_packed_hash` holds them there).
 - **Building one.** `DUMP`/`RESTORE`, `MOVE`, migrations and snapshots build a
   collection in the representation its encoding calls for from the start,
   so a large one is never filled packed and converted.
@@ -601,10 +602,74 @@ both sides of them, against `main` and Redis. From its first run
 | list, 5 items | 429 | 181 | 113 |
 | set, 200 strings (a hash table) | 11,541 | 11,564 | 6,320 |
 
-What is left between a small collection and Redis is the key itself: the
-keyspace's `Dict` slot and the 72-byte `Entry`, against Redis's 24-byte
-`dictEntry` and 16-byte `robj`. A set past its packing still costs a `Dict`'s
-hundred bytes a member.
+What was left between a small collection and Redis after packing was the key
+itself, and the values beside it: the next section.
+
+### Keys and values
+
+Every key is a slot in its database's `Dict`, so a byte saved there is saved
+for every key; and most values are short strings, small numbers or elements
+of a collection past its packing, each with a header and an allocation of
+its own. Five changes, none of them unsafe and none visible to a client:
+
+- **Pages instead of one `Vec` of slots** (`dict.rs`). Slots fill pages of
+  1,024; only the last page grows, by doubling. A single `Vec` held up to half
+  its capacity in room it had doubled into (31% at 100,000 keys) and copied
+  every slot each time it grew. Now the slack is part of one page and growth
+  copies at most a page.
+- **No stored hash.** A slot carried its key's 64-bit hash so the index could
+  resize without re-hashing. It now re-hashes on a resize and on a removal,
+  and hashbrown's control bytes keep the seven bits a probe filters on: eight
+  bytes a slot for an extra SipHash per resize step and per removal.
+- **Short byte strings in place** (`dict::Key`): a key, a hash field or value
+  past packing, a sorted set member and a large list's element of up to 22
+  bytes is held in its 24-byte slot; a longer one in an allocation of exactly
+  its length. Before, every one was a 24-byte `Vec` header and an allocation
+  of its own, which the arena's allocator rounds up to 32 bytes.
+- **Strings in the value** (`db.rs`). A string of up to 46 bytes lives in the
+  key's 48-byte `Value` (`Value::Short`), as Redis embeds one of up to 44 in
+  its object; a string that is an integer in its canonical spelling is held as
+  the number (`Value::Int`), as Redis's `int` encoding holds it, and `INCR`
+  works on it without parsing or allocating. Only canonical spellings are held
+  as numbers (`007`, `+1` and `-0` stay text), so every read gives back the
+  bytes written. A write in place (`APPEND`, `SETRANGE`, `SETBIT`) widens the
+  value into a buffer and narrows it again to what the result fits.
+  `OBJECT ENCODING` was already worked out from the bytes.
+- **Large lists as a chain of packed nodes** (`pack::Chain`): see the table
+  above. A large list's element had been a `Deque` slot and an allocation.
+
+| Bytes per key (`docker/bench/results/collections-leaner.md`) | Packed | Now | Redis 7.2 |
+|---|---:|---:|---:|
+| string, 64 bytes | 212 | 157 | 194 |
+| string, 20 bytes | 170 | 94 | 97 |
+| counter | 155 | 94 | 65 |
+| hash, 5 fields | 226 | 171 | 161 |
+| set, 5 integers | 181 | 126 | 89 |
+| sorted set, 5 members | 225 | 170 | 97 |
+| list, 5 items | 181 | 126 | 113 |
+| hash, 200 fields | 1,902 | 1,880 | 2,616 |
+| set, 200 strings | 11,564 | 7,700 | 6,352 |
+| sorted set, 200 members | 21,446 | 18,092 | 18,415 |
+| list, 2,000 items | 69,296 | 26,136 | 24,794 |
+
+These are `used_memory`, which counts what was asked of the allocator. The
+arena's allocator (talc) gives each allocation a 32-byte-aligned chunk with an
+eight-byte tail, so every allocation removed saves more real memory than the
+table shows: about 24 bytes on average beyond its length.
+
+Interleaved over five rounds against the build before, the commands were
+within the rig's noise, except pushes and pops at the head of a large list
+(`LPUSH` -7%, `LPOP` -8%): a head node is a packed buffer, and adding or
+removing at its front moves up to 8 KB of it, where the `Deque` it replaced
+was O(1) at both ends. Redis's quicklist pays the same. That is the price of a
+large list taking 62% less memory.
+
+Not done here: a sorted set past its packing keeps each member twice (in its
+`Dict` and its ordered blocks; both are inline up to 22 bytes), and a member,
+field or element longer than 22 bytes past packing is still an allocation of
+its own. Packing those into one byte arena per collection would close most of
+what is left against Redis on large collections, at the cost of a new
+structure under `SSCAN`, `SPOP` and the random members.
 
 Speed did not move. Measured run against run, the two builds differed by up to
 13% either way on the same command, which is the rig's noise; interleaved, five

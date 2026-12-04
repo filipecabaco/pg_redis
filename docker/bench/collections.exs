@@ -66,6 +66,17 @@ defmodule Shapes do
     do: ~S[printf "SADD k:%d", i; for (j = 0; j < 200; j++) printf " member-%d", j; printf "\n"]
   def gen("sorted set, 5 members"), do: ~S[printf "ZADD k:%d 1 a 2 b 3 c 4 d 5 e\n", i]
   def gen("list, 5 items"), do: ~S[printf "RPUSH k:%d job-a job-b job-c job-d job-e\n", i]
+  def gen("counter"), do: ~S[printf "SET k:%d %d\n", i, i * 7]
+  def gen("string, 20 bytes"), do: ~S[printf "SET k:%d session-%013d\n", i, i]
+
+  def gen("hash, 200 fields"),
+    do: ~S[printf "HSET k:%d", i; for (j = 0; j < 200; j++) printf " f%d v%d", j, j; printf "\n"]
+
+  def gen("sorted set, 200 members"),
+    do: ~S[printf "ZADD k:%d", i; for (j = 0; j < 200; j++) printf " %d m%d", j, j; printf "\n"]
+
+  def gen("list, 2000 items"),
+    do: ~S[printf "RPUSH k:%d", i; for (j = 0; j < 2000; j++) printf " job-%06d", j; printf "\n"]
 
   def all,
     do: [
@@ -76,7 +87,12 @@ defmodule Shapes do
       {"set, 5 strings", 100_000},
       {"set, 200 strings", 2_000},
       {"sorted set, 5 members", 100_000},
-      {"list, 5 items", 100_000}
+      {"list, 5 items", 100_000},
+      {"counter", 100_000},
+      {"string, 20 bytes", 100_000},
+      {"hash, 200 fields", 2_000},
+      {"sorted set, 200 members", 2_000},
+      {"list, 2000 items", 200}
     ]
 end
 

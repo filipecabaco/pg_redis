@@ -16,9 +16,8 @@
 use allocator_api2::alloc::Allocator;
 use allocator_api2::vec::Vec;
 
-use super::Bytes;
 use super::db::Value;
-use super::dict::{Dict, Seed};
+use super::dict::{Dict, Key, Seed};
 
 const NONE: u32 = u32::MAX;
 
@@ -210,7 +209,7 @@ impl<A: Allocator + Clone> Keyspace<A> {
     }
 
     /// Remove the entry at position `i`, moving the last one into its place.
-    pub fn remove_at(&mut self, i: usize) -> (Bytes<A>, Entry<A>) {
+    pub fn remove_at(&mut self, i: usize) -> (Key<A>, Entry<A>) {
         self.unindex(i);
         let last = self.dict.len() - 1;
         let (k, e) = self.dict.remove_at(i);
@@ -270,6 +269,7 @@ impl<A: Allocator + Clone> Keyspace<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memdb::Bytes;
     use allocator_api2::alloc::Global;
 
     fn ks() -> Keyspace<Global> {

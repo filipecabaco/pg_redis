@@ -23,10 +23,7 @@ use allocator_api2::alloc::Allocator;
 use allocator_api2::boxed::Box;
 use allocator_api2::vec::Vec;
 
-use super::Bytes;
-use super::bytes_in;
-use super::deque::Deque;
-use super::dict::{Dict, Seed};
+use super::dict::{Dict, Key, Seed};
 use super::encoding::Enc;
 use super::zset::ZSet;
 use crate::commands::{LexBound, ScoreBound};
@@ -262,7 +259,7 @@ pub enum Fields<A: Allocator + Clone> {
     Packed(Pack<A>),
     /// Boxed: a hash table is the rare large case, and inline it would make
     /// every key's value as wide as it is (`Value`).
-    Table(Box<Dict<Bytes<A>, A>, A>),
+    Table(Box<Dict<Key<A>, A>, A>),
 }
 
 impl<A: Allocator + Clone> Fields<A> {
@@ -342,7 +339,7 @@ impl<A: Allocator + Clone> Fields<A> {
             },
             Fields::Table(d) => {
                 let alloc = d.alloc();
-                d.insert(field, bytes_in(value, alloc)).is_none()
+                d.insert(field, Key::new_in(value, alloc)).is_none()
             }
         }
     }
@@ -389,7 +386,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 }
                 0
             }
-            Fields::Table(d) => d.scan(cursor, count, |k, v| visit(k, v)),
+            Fields::Table(d) => d.scan(cursor, count, |k, v| visit(k, v.as_slice())),
         }
     }
 
@@ -409,7 +406,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 let alloc = p.buf.allocator().clone();
                 let mut d = Dict::new_in(seed, alloc.clone());
                 for (k, v) in self.iter() {
-                    d.insert(k, bytes_in(v, alloc.clone()));
+                    d.insert(k, Key::new_in(v, alloc.clone()));
                 }
                 *self = Fields::Table(Box::new_in(d, alloc));
             }
@@ -612,18 +609,266 @@ impl<A: Allocator + Clone> Members<A> {
 
 // ─────────────────────────────── lists ──────────────────────────────────────
 
-/// The bytes a packed list may hold before it becomes a [`Deque`]: one
-/// quicklist node at Redis's default `list-max-listpack-size` (-2, 8 KB). A
-/// list keeps no encoding of its own (`OBJECT ENCODING` works it out from the
-/// elements), so this decides the representation only, never a reply.
+/// The bytes one packed node of a list holds: one quicklist node at Redis's
+/// default `list-max-listpack-size` (-2, 8 KB). A list keeps no encoding of
+/// its own (`OBJECT ENCODING` works it out from the elements), so this
+/// decides the representation only, never a reply.
 const LIST_PACK_BYTES: usize = 8192;
 
-/// A list's elements: packed while small, a [`Deque`] once it outgrows one
-/// node. The move is one way; a list that empties is deleted, and starts
-/// packed again when it is next pushed to.
+/// A list's elements in one buffer: what a small list is, and each node of
+/// a large one.
+impl<A: Allocator> Pack<A> {
+    fn pop_front_elem(&mut self) -> Option<std::vec::Vec<u8>> {
+        if self.len() == 0 {
+            return None;
+        }
+        let (v, end) = read_at(&self.buf, 0);
+        let v = v.to_vec();
+        self.cut(0, end, 1);
+        Some(v)
+    }
+
+    fn pop_back_elem(&mut self) -> Option<std::vec::Vec<u8>> {
+        let at = self.offset_of(self.len().checked_sub(1)?)?;
+        let (v, end) = read_at(&self.buf, at);
+        let v = v.to_vec();
+        self.cut(at, end, 1);
+        Some(v)
+    }
+
+    fn get_elem(&self, i: usize) -> Option<&[u8]> {
+        self.offset_of(i).map(|at| read_at(&self.buf, at).0)
+    }
+
+    fn set_elem(&mut self, i: usize, v: &[u8]) -> bool {
+        let Some(at) = self.offset_of(i) else {
+            return false;
+        };
+        self.replace_at(at, v);
+        true
+    }
+
+    /// Insert `v` at index `i` (`i <= len`).
+    fn insert_elem(&mut self, i: usize, v: &[u8]) {
+        let at = self.offset_of(i).unwrap_or(self.buf.len());
+        self.insert_at(at, &[v]);
+    }
+
+    /// Keep elements `start..=stop` (in range, `start <= stop`).
+    fn trim_elems(&mut self, start: usize, stop: usize) {
+        let len = self.len();
+        if stop + 1 < len {
+            let from = self.offset_of(stop + 1).unwrap_or(self.buf.len());
+            let end = self.buf.len();
+            self.cut(from, end, len - stop - 1);
+        }
+        if start > 0 {
+            let to = self.offset_of(start).unwrap_or(self.buf.len());
+            self.cut(0, to, start);
+        }
+    }
+
+    /// Whether `v` fits in a list node without taking it past one node's
+    /// bytes. An empty node takes anything, so a node is never empty.
+    fn fits(&self, v: &[u8]) -> bool {
+        self.len() == 0 || self.buf.len() + len_size(v.len()) + v.len() <= LIST_PACK_BYTES
+    }
+}
+
+/// A list past one node: a chain of packed nodes of up to [`LIST_PACK_BYTES`]
+/// each, as Redis's quicklist is. A push or pop at either end touches only
+/// the node there; an index walks the nodes' counts, then one node.
+pub struct Chain<A: Allocator + Clone> {
+    /// Never an empty node.
+    nodes: Vec<Pack<A>, A>,
+    len: usize,
+}
+
+impl<A: Allocator + Clone> Chain<A> {
+    /// A packed list's elements, split into nodes.
+    fn from_pack(p: &Pack<A>) -> Self {
+        let alloc = p.buf.allocator().clone();
+        let mut c = Chain {
+            nodes: Vec::new_in(alloc),
+            len: 0,
+        };
+        for v in p.iter() {
+            c.push_back(v);
+        }
+        c
+    }
+
+    fn alloc(&self) -> A {
+        self.nodes.allocator().clone()
+    }
+
+    fn fresh(&self, v: &[u8]) -> Pack<A> {
+        let mut p = Pack::new_in(self.alloc());
+        p.push(v);
+        p
+    }
+
+    pub fn push_back(&mut self, v: &[u8]) {
+        match self.nodes.last_mut() {
+            Some(last) if last.fits(v) => last.push(v),
+            _ => {
+                let p = self.fresh(v);
+                self.nodes.push(p);
+            }
+        }
+        self.len += 1;
+    }
+
+    pub fn push_front(&mut self, v: &[u8]) {
+        match self.nodes.first_mut() {
+            Some(first) if first.fits(v) => first.insert_at(0, &[v]),
+            _ => {
+                let p = self.fresh(v);
+                self.nodes.insert(0, p);
+            }
+        }
+        self.len += 1;
+    }
+
+    pub fn pop_front(&mut self) -> Option<std::vec::Vec<u8>> {
+        let first = self.nodes.first_mut()?;
+        let v = first.pop_front_elem()?;
+        if first.len() == 0 {
+            self.nodes.remove(0);
+        }
+        self.len -= 1;
+        Some(v)
+    }
+
+    pub fn pop_back(&mut self) -> Option<std::vec::Vec<u8>> {
+        let last = self.nodes.last_mut()?;
+        let v = last.pop_back_elem()?;
+        if last.len() == 0 {
+            self.nodes.pop();
+        }
+        self.len -= 1;
+        Some(v)
+    }
+
+    /// The node holding index `i`, and `i` within it.
+    fn locate(&self, mut i: usize) -> Option<(usize, usize)> {
+        if i >= self.len {
+            return None;
+        }
+        for (ni, n) in self.nodes.iter().enumerate() {
+            if i < n.len() {
+                return Some((ni, i));
+            }
+            i -= n.len();
+        }
+        None
+    }
+
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let (ni, j) = self.locate(i)?;
+        self.nodes[ni].get_elem(j)
+    }
+
+    pub fn set(&mut self, i: usize, v: &[u8]) -> bool {
+        let Some((ni, j)) = self.locate(i) else {
+            return false;
+        };
+        self.nodes[ni].set_elem(j, v);
+        self.split_if_over(ni);
+        true
+    }
+
+    /// Insert `v` so it ends up at index `i` (`i <= len`).
+    pub fn insert(&mut self, i: usize, v: &[u8]) {
+        let Some((ni, j)) = self.locate(i) else {
+            self.push_back(v);
+            return;
+        };
+        self.nodes[ni].insert_elem(j, v);
+        self.len += 1;
+        self.split_if_over(ni);
+    }
+
+    /// A node a write took past one node's bytes is split in two, by
+    /// elements, as quicklist splits one.
+    fn split_if_over(&mut self, ni: usize) {
+        if self.nodes[ni].buf.len() <= LIST_PACK_BYTES || self.nodes[ni].len() < 2 {
+            return;
+        }
+        let half = self.nodes[ni].len() / 2;
+        let mut tail = Pack::new_in(self.alloc());
+        for v in self.nodes[ni].iter().skip(half) {
+            tail.push(v);
+        }
+        let n = self.nodes[ni].len();
+        self.nodes[ni].trim_elems(0, half - 1);
+        debug_assert_eq!(self.nodes[ni].len() + tail.len(), n);
+        self.nodes.insert(ni + 1, tail);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.nodes.iter().flat_map(Pack::iter)
+    }
+
+    /// Keep only the elements `keep` accepts, given each one's index.
+    pub fn retain_indexed(&mut self, mut keep: impl FnMut(usize, &[u8]) -> bool) {
+        let mut kept = Chain {
+            nodes: Vec::new_in(self.alloc()),
+            len: 0,
+        };
+        for (i, v) in self.iter().enumerate() {
+            if keep(i, v) {
+                kept.push_back(v);
+            }
+        }
+        *self = kept;
+    }
+
+    /// Keep elements `start..=stop` (in range, `start <= stop`): whole nodes
+    /// go from either end, and the two left at the ends are cut, so trimming
+    /// a capped list (`LPUSH` then `LTRIM 0 999`) costs what it drops.
+    pub fn trim(&mut self, start: usize, stop: usize) {
+        let mut drop_back = self.len - stop - 1;
+        while let Some(last) = self.nodes.last_mut() {
+            let n = last.len();
+            if drop_back >= n {
+                self.nodes.pop();
+                drop_back -= n;
+            } else {
+                if drop_back > 0 {
+                    last.trim_elems(0, n - drop_back - 1);
+                }
+                break;
+            }
+        }
+        let mut drop_front = start;
+        let mut gone = 0;
+        while drop_front > 0 && gone < self.nodes.len() {
+            let n = self.nodes[gone].len();
+            if drop_front >= n {
+                drop_front -= n;
+                gone += 1;
+            } else {
+                break;
+            }
+        }
+        self.nodes.drain(..gone);
+        if drop_front > 0
+            && let Some(first) = self.nodes.first_mut()
+        {
+            let n = first.len();
+            first.trim_elems(drop_front, n - 1);
+        }
+        self.len = stop + 1 - start;
+    }
+}
+
+/// A list's elements: packed while small, a [`Chain`] of packed nodes once
+/// it outgrows one. The move is one way; a list that empties is deleted, and
+/// starts packed again when it is next pushed to.
 pub enum Items<A: Allocator + Clone> {
     Packed(Pack<A>),
-    Table(Deque<Bytes<A>, A>),
+    Table(Chain<A>),
 }
 
 impl<A: Allocator + Clone> Items<A> {
@@ -643,36 +888,27 @@ impl<A: Allocator + Clone> Items<A> {
     pub fn len(&self) -> usize {
         match self {
             Items::Packed(p) => p.len(),
-            Items::Table(d) => d.len(),
+            Items::Table(c) => c.len,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        match self {
-            Items::Packed(p) => p.len() == 0,
-            Items::Table(d) => d.is_empty(),
-        }
+        self.len() == 0
     }
 
-    /// Past one node's bytes, a packed list becomes a [`Deque`].
+    /// Past one node's bytes, a packed list becomes a [`Chain`].
     fn outgrow(&mut self) {
         let Items::Packed(p) = self else { return };
         if p.buf.len() <= LIST_PACK_BYTES {
             return;
         }
-        let alloc = p.buf.allocator().clone();
-        let mut d = Deque::new_in(alloc.clone());
-        d.replace_with(p.iter().map(|v| bytes_in(v, alloc.clone())));
-        *self = Items::Table(d);
+        *self = Items::Table(Chain::from_pack(p));
     }
 
     pub fn push_front(&mut self, v: &[u8]) {
         match self {
             Items::Packed(p) => p.insert_at(0, &[v]),
-            Items::Table(d) => {
-                let b = bytes_in(v, d.alloc());
-                d.push_front(b);
-            }
+            Items::Table(c) => c.push_front(v),
         }
         self.outgrow();
     }
@@ -680,81 +916,47 @@ impl<A: Allocator + Clone> Items<A> {
     pub fn push_back(&mut self, v: &[u8]) {
         match self {
             Items::Packed(p) => p.push(v),
-            Items::Table(d) => {
-                let b = bytes_in(v, d.alloc());
-                d.push_back(b);
-            }
+            Items::Table(c) => c.push_back(v),
         }
         self.outgrow();
     }
 
     pub fn pop_front(&mut self) -> Option<std::vec::Vec<u8>> {
         match self {
-            Items::Packed(p) => {
-                if p.len() == 0 {
-                    return None;
-                }
-                let (v, end) = read_at(&p.buf, 0);
-                let v = v.to_vec();
-                p.cut(0, end, 1);
-                Some(v)
-            }
-            Items::Table(d) => d.pop_front().map(|v| v.to_vec()),
+            Items::Packed(p) => p.pop_front_elem(),
+            Items::Table(c) => c.pop_front(),
         }
     }
 
     pub fn pop_back(&mut self) -> Option<std::vec::Vec<u8>> {
         match self {
-            Items::Packed(p) => {
-                let at = p.offset_of(p.len().checked_sub(1)?)?;
-                let (v, end) = read_at(&p.buf, at);
-                let v = v.to_vec();
-                p.cut(at, end, 1);
-                Some(v)
-            }
-            Items::Table(d) => d.pop_back().map(|v| v.to_vec()),
+            Items::Packed(p) => p.pop_back_elem(),
+            Items::Table(c) => c.pop_back(),
         }
     }
 
     pub fn get(&self, i: usize) -> Option<&[u8]> {
         match self {
-            Items::Packed(p) => p.offset_of(i).map(|at| read_at(&p.buf, at).0),
-            Items::Table(d) => d.get(i).map(|v| v.as_slice()),
+            Items::Packed(p) => p.get_elem(i),
+            Items::Table(c) => c.get(i),
         }
     }
 
     /// Replace element `i`; whether there was one.
     pub fn set(&mut self, i: usize, v: &[u8]) -> bool {
-        match self {
-            Items::Packed(p) => {
-                let Some(at) = p.offset_of(i) else {
-                    return false;
-                };
-                p.replace_at(at, v);
-            }
-            Items::Table(d) => {
-                let alloc = d.alloc();
-                let Some(slot) = d.get_mut(i) else {
-                    return false;
-                };
-                *slot = bytes_in(v, alloc);
-            }
-        }
+        let done = match self {
+            Items::Packed(p) => p.set_elem(i, v),
+            Items::Table(c) => c.set(i, v),
+        };
         self.outgrow();
-        true
+        done
     }
 
     /// Insert `v` so it ends up at index `i` (`i <= len`).
     pub fn insert(&mut self, i: usize, v: &[u8]) {
         match self {
-            Items::Packed(p) => {
-                let at = p.offset_of(i).unwrap_or(p.buf.len());
-                p.insert_at(at, &[v]);
-            }
-            Items::Table(d) => {
-                let b = bytes_in(v, d.alloc());
-                d.insert(i, b);
-            }
+            Items::Packed(p) => p.insert_elem(i, v),
+            Items::Table(c) => c.insert(i, v),
         }
         self.outgrow();
     }
@@ -762,7 +964,7 @@ impl<A: Allocator + Clone> Items<A> {
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         match self {
             Items::Packed(p) => Either::L(p.iter()),
-            Items::Table(d) => Either::R(d.iter().map(|v| v.as_slice())),
+            Items::Table(c) => Either::R(c.iter()),
         }
     }
 
@@ -780,26 +982,15 @@ impl<A: Allocator + Clone> Items<A> {
                 kept.shrink();
                 *p = kept;
             }
-            Items::Table(d) => d.retain_indexed(|i, v| keep(i, v)),
+            Items::Table(c) => c.retain_indexed(keep),
         }
     }
 
     /// Keep elements `start..=stop` (in range, `start <= stop`), drop the rest.
     pub fn trim(&mut self, start: usize, stop: usize) {
         match self {
-            Items::Packed(p) => {
-                let len = p.len();
-                if stop + 1 < len {
-                    let from = p.offset_of(stop + 1).unwrap_or(p.buf.len());
-                    let end = p.buf.len();
-                    p.cut(from, end, len - stop - 1);
-                }
-                if start > 0 {
-                    let to = p.offset_of(start).unwrap_or(p.buf.len());
-                    p.cut(0, to, start);
-                }
-            }
-            Items::Table(d) => d.trim(start, stop),
+            Items::Packed(p) => p.trim_elems(start, stop),
+            Items::Table(c) => c.trim(start, stop),
         }
     }
 
@@ -807,6 +998,15 @@ impl<A: Allocator + Clone> Items<A> {
     #[cfg(test)]
     pub fn is_packed(&self) -> bool {
         matches!(self, Items::Packed(_))
+    }
+
+    /// How many nodes it has: 1 while packed.
+    #[cfg(test)]
+    pub fn nodes(&self) -> usize {
+        match self {
+            Items::Packed(_) => 1,
+            Items::Table(c) => c.nodes.len(),
+        }
     }
 }
 
@@ -1400,11 +1600,12 @@ mod tests {
         assert!(z.nth_unordered(40).is_none());
     }
 
-    /// A packed list answers as a `Deque` does through pushes and pops at
-    /// both ends, sets, inserts, removals and trims; past one node it becomes
-    /// one, and keeps answering the same.
+    /// A list answers as a `VecDeque` does through pushes and pops at both
+    /// ends, sets, inserts, removals and trims, packed and as a chain of
+    /// nodes: element sizes vary by round, so many rounds span several nodes,
+    /// split them and trim whole ones away.
     #[test]
-    fn a_packed_list_matches_a_deque() {
+    fn a_list_matches_a_vecdeque_packed_and_chained() {
         let mut x: u64 = 0x5851_f42d_4c95_7f2d;
         let mut rand = move || {
             x ^= x << 13;
@@ -1412,11 +1613,14 @@ mod tests {
             x ^= x << 17;
             x
         };
+        let mut chained = 0;
         for round in 0..100 {
+            let widest = [40, 300, 1000][round % 3];
+            let mut most = 0;
             let mut l: Items<Global> = Items::new_in(Global);
             let mut model: std::collections::VecDeque<std::vec::Vec<u8>> = Default::default();
-            for step in 0..400 {
-                let v = vec![b'a' + (rand() % 26) as u8; (rand() % 40) as usize];
+            for step in 0..1000 {
+                let v = vec![b'a' + (rand() % 26) as u8; (rand() % widest) as usize];
                 match rand() % 9 {
                     0 | 1 => {
                         l.push_front(&v);
@@ -1460,6 +1664,7 @@ mod tests {
                     }
                 }
                 assert_eq!(l.len(), model.len(), "round {round} step {step}");
+                most = most.max(l.nodes());
             }
             let got: std::vec::Vec<_> = l.iter().map(<[u8]>::to_vec).collect();
             assert_eq!(
@@ -1471,7 +1676,26 @@ mod tests {
                 assert_eq!(l.get(i), Some(&v[..]));
             }
             assert_eq!(l.get(model.len()), None);
+            chained += usize::from(most > 2);
         }
+        assert!(chained > 20, "only {chained} rounds spanned several nodes");
+    }
+
+    /// A capped list, `LPUSH` then `LTRIM 0 999`, keeps a thousand elements
+    /// in a few nodes however many go through it.
+    #[test]
+    fn a_capped_list_trims_whole_nodes() {
+        let mut l: Items<Global> = Items::new_in(Global);
+        for i in 0..20_000u32 {
+            l.push_front(format!("event-{i:08}").as_bytes());
+            if l.len() > 1000 {
+                l.trim(0, 999);
+            }
+        }
+        assert_eq!(l.len(), 1000);
+        assert_eq!(l.get(0), Some(&b"event-00019999"[..]));
+        assert_eq!(l.get(999), Some(&b"event-00019000"[..]));
+        assert!(l.nodes() <= 3, "{} nodes", l.nodes());
     }
 
     #[test]

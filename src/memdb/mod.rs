@@ -2,7 +2,7 @@
 //!
 //! A database is a [`Db`]: one dictionary from key to [`Entry`], each holding
 //! a typed [`Value`] built from ordinary collections — [`dict::Dict`] for the
-//! keyspace, hashes and sets, [`deque::Deque`] for lists, [`zset::ZSet`] for
+//! keyspace, hashes and sets, [`pack::Items`] for lists, [`zset::ZSet`] for
 //! sorted sets. Every collection is generic over its allocator: the server
 //! gives them the shared-memory arena (`crate::shm`), the unit tests the
 //! process heap, and nothing in this module knows which.
@@ -13,7 +13,6 @@
 #![forbid(unsafe_code)]
 
 mod db;
-pub mod deque;
 pub mod dict;
 pub mod encoding;
 pub mod keyspace;

@@ -313,6 +313,14 @@ echo "wrote docs/bench.json: commit it with the change it measures"
 description = "Benchmark the four storage policies against Redis on pinned CPUs (docker/bench/suite.exs)"
 run = "elixir docker/bench/suite.exs"
 
+[tasks.bench-collections]
+description = "Memory per key and speed of the collections: main vs this checkout vs Redis (docker/bench/collections.exs)"
+run = [
+  "git archive main | docker build -q -t pg_redis:main -",
+  "docker compose build -q postgres",
+  "elixir docker/bench/collections.exs",
+]
+
 [tasks.bench-sqlapi]
 description = "Benchmark RESP vs redis.exec over SQL vs the same through PostgREST, with baselines (docker/bench/sqlapi.exs)"
 run = "elixir docker/bench/sqlapi.exs"

@@ -159,6 +159,19 @@ async def recv(ws, timeout=5):
         return None
 
 
+async def subscribed(word, n, timeout=5):
+    """Wait until `n` subscriptions are on channels named with `word`: a client
+    has its hello before its server's layer has subscribed to the group, and
+    a group_send in between is lost, on Redis as here."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        chans = [c for c in r.pubsub_channels() if word in c]
+        if chans and sum(count for _, count in r.pubsub_numsub(*chans)) >= n:
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
 async def http_get(path):
     return await asyncio.to_thread(lambda: json.load(urllib.request.urlopen(f"http://127.0.0.1:{path}")))
 
@@ -224,6 +237,7 @@ async def check_channels():
     a = await connect(f"ws://127.0.0.1:{PORTS['a']}/ws/pubsub/news/")
     b = await connect(f"ws://127.0.0.1:{PORTS['b']}/ws/pubsub/news/")
     hello_a, _ = await recv(a), await recv(b)
+    await subscribed("news", 2)
     await http_get(f"{PORTS['b']}/send?alias=pubsub&group=news&text=extra")
     got_a, got_b = await recv(a), await recv(b)
     check("group_send on server b reaches the client on server a",

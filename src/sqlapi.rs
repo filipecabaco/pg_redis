@@ -771,15 +771,25 @@ mod tests {
     /// blocked on, and BUSY once the wait runs out.
     #[pg_test(error = "BUSY a script or transaction holds the database; try again")]
     fn a_database_held_exclusive_answers_busy() {
+        // Database 4, which no other test here uses; still retried, since the
+        // tests run in parallel and a worker's sweep holds each database
+        // shared for a moment now and then.
         let locks = crate::db_locks().unwrap();
-        assert!(locks.lock(5).try_exclusive());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !locks.lock(4).try_exclusive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "database 4 stayed held"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         struct Unlock;
         impl Drop for Unlock {
             fn drop(&mut self) {
-                crate::db_locks().unwrap().lock(5).unlock_exclusive();
+                crate::db_locks().unwrap().lock(4).unlock_exclusive();
             }
         }
         let _unlock = Unlock;
-        exec("'GET','k'", 5);
+        exec("'GET','k'", 4);
     }
 }

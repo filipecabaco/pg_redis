@@ -20,6 +20,11 @@ impl<T, A: Allocator + Clone> Deque<T, A> {
         }
     }
 
+    /// The allocator its buffers live in.
+    pub fn alloc(&self) -> A {
+        self.back.allocator().clone()
+    }
+
     pub fn len(&self) -> usize {
         self.front.len() + self.back.len()
     }

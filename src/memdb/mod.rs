@@ -18,6 +18,7 @@ pub mod dict;
 pub mod encoding;
 pub mod keyspace;
 pub mod lru;
+pub mod pack;
 pub mod zset;
 
 pub use db::{Copied, Db, ReapedFields, Score, pause_expiry, take_reaped};

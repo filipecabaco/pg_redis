@@ -349,12 +349,13 @@ A list's encoding is worked out from its elements: a listpack while they fit
 one quicklist node, which at the default `list-max-listpack-size` of -2 is
 8 KB as a listpack would store them.
 
-**Memory.** Each collection carries its encoding beside its dictionary. A
-listpack deletes in place: the entries after the hole move down one, O(n) for
-the at most 512 entries a packed collection holds. An intset is sorted when it
-is read, and put in sorted order once when it becomes a listpack. A hash table
-keeps the dictionary's order, and a removal moves the last entry into the
-hole.
+**Memory.** Each collection carries its encoding beside its elements, and the
+encoding decides how they are stored ([Packed collections](#packed-collections)).
+A listpack or an intset is one packed buffer, and deletes in place: the bytes
+after the hole move down, O(n) for the at most 512 entries a packed collection
+holds. An intset is sorted when it is read, and put in sorted order once when
+it becomes a listpack. A hash table keeps the dictionary's order, and a
+removal moves the last entry into the hole.
 
 **Tables.** `redis.hash_N` and `redis.set_N` have a `seq` column, set from the
 sequence `redis.seq` when a row is inserted and left alone when a field's value
@@ -535,14 +536,83 @@ list) is an ordinary insert.
 
 | Type | Structure |
 |---|---|
-| Keyspace, hash, set | `dict::Dict`: entries in a dense `Vec`, found through a hashbrown `HashTable` of positions. Dense storage gives a random entry in O(1) (for `RANDOMKEY`, `SRANDMEMBER`, `SPOP`, `HRANDFIELD`, `ZRANDMEMBER` and eviction sampling), and removal swaps the last entry into the hole, except in a listpack-encoded hash or set, which keeps its order ([Order and encodings](#order-and-encodings)). Keys hash with SipHash under a per-postmaster random key, so a client cannot aim keys at one bucket. |
-| List | `deque::Deque`: two stacks back to back, the head reversed. Pushes and pops at either end are O(1) amortised, indexing is O(1). |
-| Sorted set | `zset::ZSet`: a `Dict` from member to score beside the members in `(score, member)` order, kept as sorted blocks of up to 256, with a Fenwick tree of the blocks' lengths. A member or a score bound is a binary search over the blocks' last entries and then within one block, and a rank a descent of the tree, so `ZADD`, `ZREM`, `ZPOPMIN`, `ZPOPMAX`, `ZRANK` and a range by rank or score cost O(log n), as on Redis's skiplist. An insert or a removal moves at most one block. ([Pops and random members](#pops-and-random-members)) |
+| Keyspace, and a hash or set past its packing | `dict::Dict`: entries in a dense `Vec`, found through a hashbrown `HashTable` of positions. Dense storage gives a random entry in O(1) (for `RANDOMKEY`, `SRANDMEMBER`, `SPOP`, `HRANDFIELD`, `ZRANDMEMBER` and eviction sampling), and removal swaps the last entry into the hole. Keys hash with SipHash under a per-postmaster random key, so a client cannot aim keys at one bucket. |
+| A small hash, set, sorted set or list | `pack::Pack`: one buffer of elements, each its length then its bytes, in the collection's order ([Packed collections](#packed-collections)). |
+| List past one node | `deque::Deque`: two stacks back to back, the head reversed. Pushes and pops at either end are O(1) amortised, indexing is O(1). |
+| Sorted set past its packing | `zset::ZSet`: a `Dict` from member to score beside the members in `(score, member)` order, kept as sorted blocks of up to 256, with a Fenwick tree of the blocks' lengths. A member or a score bound is a binary search over the blocks' last entries and then within one block, and a rank a descent of the tree, so `ZADD`, `ZREM`, `ZPOPMIN`, `ZPOPMAX`, `ZRANK` and a range by rank or score cost O(log n), as on Redis's skiplist. An insert or a removal moves at most one block. ([Pops and random members](#pops-and-random-members)) |
 
 Every collection is generic over its allocator (`allocator_api2`). The server
 gives them `shm::Shm` and the unit tests give them the ordinary heap, which is
 how the whole engine, down to full command lines through `store::run`, is
 tested without PostgreSQL.
+
+### Packed collections
+
+A `Dict` spends, per element, a 64-bit hash, an index slot and one allocation
+for the key and another for the value: over a hundred bytes before the data. A
+hash of five short fields cost 775 bytes where Redis spends 161. So while a
+collection is small enough that Redis would keep it packed, pg_redis does too:
+`pack::Fields` (a hash), `Members` (a set), `Sorted` (a sorted set) and `Items`
+(a list) are each a `Pack` (one buffer, each element its LEB128 length then its
+bytes) or the structure above.
+
+- **What decides it.** For a hash, set and sorted set, the encoding Redis
+  would give it ([Order and encodings](#order-and-encodings)): packed while it
+  is a listpack or an intset, unpacked once it is a hash table or skiplist,
+  and packed again if Redis would rebuild it so (`SPOP`). Every place an
+  encoding changes calls `settle`, which converts in the collection's order.
+  A list keeps no encoding, so it is packed while its buffer is within one
+  quicklist node at the default `list-max-listpack-size` (8 KB), and unpacked
+  past it, one way: an emptied list is deleted, and its next push starts it
+  packed again.
+- **What it costs.** Lookups in a packed collection walk it, as in a Redis
+  listpack: the limits (128 entries of at most 64 bytes, by default) keep the
+  walk short, and a short walk with no hashing costs about what a hash lookup
+  does. Nothing changes order or replies: the packed order is the order the
+  `Dict` or `ZSet` kept (insertion order with in-place removal for a listpack,
+  `(score, member)` for a sorted set, sorted on read for an intset), and
+  `HSCAN`/`SSCAN`/`ZSCAN` of a packed collection already returned it whole.
+  `ZRANGEBYLEX` over a sorted set of mixed scores, which Redis leaves
+  undefined, is searched as the `ZSet` searched it, so even that answers as
+  before.
+- **What it saves beside the data.** Every key pays for the widest value a
+  key can hold, so the wide structures are boxed: the hash table of a large
+  hash or set, and the `ZSet` of a large sorted set. A `Value` went from 104
+  bytes to 56 and a keyspace `Entry` from 120 to 72, for every key, strings
+  included (`a_value_is_as_narrow_as_a_packed_hash` holds them there).
+- **Building one.** `DUMP`/`RESTORE`, `MOVE`, migrations and snapshots build a
+  collection in the representation its encoding calls for from the start,
+  so a large one is never filled packed and converted.
+
+`mise run bench-collections` measures it: bytes per key for collections of the
+sizes a cache holds and past the packing limits, and the speed of commands on
+both sides of them, against `main` and Redis. From its first run
+(`docker/bench/results/collections-baseline.md`), bytes per key from `INFO`'s
+`used_memory`, 100,000 keys of each (10,000 and 2,000 of the large ones):
+
+| Shape | Before | Packed | Redis 7.2 |
+|---|---:|---:|---:|
+| string, 64 bytes | 275 | 212 | 194 |
+| hash, 5 fields | 775 | 226 | 161 |
+| hash, 50 fields | 4,905 | 1,014 | 1,085 |
+| set, 5 integers | 521 | 181 | 89 |
+| set, 5 strings | 541 | 181 | 113 |
+| sorted set, 5 members | 974 | 225 | 97 |
+| list, 5 items | 429 | 181 | 113 |
+| set, 200 strings (a hash table) | 11,541 | 11,564 | 6,320 |
+
+What is left between a small collection and Redis is the key itself: the
+keyspace's `Dict` slot and the 72-byte `Entry`, against Redis's 24-byte
+`dictEntry` and 16-byte `robj`. A set past its packing still costs a `Dict`'s
+hundred bytes a member.
+
+Speed did not move. Measured run against run, the two builds differed by up to
+13% either way on the same command, which is the rig's noise; interleaved, five
+rounds of each alternating, the medians differed by 3% or less on the
+commands most exposed: `SISMEMBER` on a packed set (+3%), `HSET` (-3%) and
+`HGET` (0%) on a hash past its packing, which now sits behind a box, and
+`ZSCORE` on a packed sorted set (+0.5%). Measure a change here interleaved, not
+as two runs.
 
 ### Pops and random members
 

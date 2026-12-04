@@ -69,6 +69,7 @@ nav:
       - Frameworks: frameworks.md
       - Operating in production: operations.md
       - Storage policies: STORAGE.md
+      - Redis from SQL and HTTP: sql-api.md
   - Reference:
       - Commands: commands.md
       - Command coverage: command-coverage.md

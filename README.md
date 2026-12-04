@@ -76,5 +76,7 @@ The full documentation is at **[filipecabaco.github.io/pg_redis](https://filipec
 - [Configuration](./docs/configuration.md): GUC reference, database selection, worker management
 - [Commands](./docs/commands.md): supported Redis commands
 - [Command coverage](./docs/command-coverage.md): full compatibility matrix
+- [Redis from SQL and HTTP](./docs/sql-api.md): `redis.exec` and `redis.pipeline`, and serving
+  them over a REST API such as PostgREST
 - [Implementation](./docs/IMPLEMENTATION.md): architecture, storage backends, the shared-memory
   layout, pub/sub, WATCH, limits, performance, testing and CI

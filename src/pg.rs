@@ -20,6 +20,14 @@ pub fn in_transaction() -> bool {
     unsafe { pg_sys::IsTransactionState() }
 }
 
+/// Whether the current transaction is read-only: `SET TRANSACTION READ ONLY`,
+/// `default_transaction_read_only`, or any transaction on a hot standby.
+pub fn read_only_transaction() -> bool {
+    // SAFETY: a plain read of a backend-local global PostgreSQL keeps for the
+    // transaction in progress.
+    unsafe { pg_sys::XactReadOnly }
+}
+
 /// Whether the current role is a superuser.
 pub fn is_superuser() -> bool {
     // SAFETY: reads the current role's catalog entry from the syscache, which

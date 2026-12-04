@@ -999,74 +999,129 @@ fn run_dispatch_batch(
     }
     // Each command's lookups, from the run that stood.
     keystats::apply_all(TALLIES.take().into_iter().flatten());
-    // What each client wrote, for the tracking invalidations sent once the
-    // batch is done: grouped by client, so a transaction's BCAST messages
-    // carry all its keys, one message per prefix, as Redis sends them.
-    let tracking = crate::server::tracking_active();
-    let mut written: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
-    let mut flushed = false;
-    let mut note = |origin: u64, key: &[u8]| match written.last_mut() {
-        Some((o, keys)) if *o == origin => keys.push(key.to_vec()),
-        _ => written.push((origin, vec![key.to_vec()])),
-    };
-    // Publish the writes so a WATCH on any worker sees them. One `write_keys()`
-    // pass, not two — it allocates a Vec per command.
-    if let Some(watch_ctl) = crate::watch_state() {
-        for (i, (((cmd, db), resp), origin)) in cmds.iter().zip(&responses).zip(origins).enumerate()
-        {
-            if wrote_nothing(cmd, resp) {
-                continue;
-            }
-            match cmd {
-                Command::FlushDb { .. } => crate::server::bump_flush_epoch(*db),
-                Command::FlushAll { .. } => {
-                    (0..crate::commands::NUM_DBS as u8).for_each(crate::server::bump_flush_epoch)
-                }
-                _ => {}
-            }
-            if matches!(cmd, Command::FlushDb { .. } | Command::FlushAll { .. })
-                && !matches!(resp, Response::Error(_))
-            {
-                flushed = true;
-            }
-            match watch_targets(cmd, *db) {
-                None => crate::watch::bump_all(watch_ctl),
-                Some(keys) => {
-                    for (d, key) in keys {
-                        if d == *db && untouched[i].contains(&key) {
-                            continue;
-                        }
-                        crate::watch::bump(watch_ctl, d, &key);
-                        if tracking && !matches!(resp, Response::Error(_)) {
-                            note(*origin, &key);
-                        }
-                    }
-                }
-            }
-        }
-        // What scripts' sub-commands wrote, recorded as they ran.
-        for (origin, target) in crate::scripting::take_writes() {
-            match target {
-                None => crate::watch::bump_all(watch_ctl),
-                Some((d, key)) => {
-                    crate::watch::bump(watch_ctl, d, &key);
-                    if tracking {
-                        note(origin, &key);
-                    }
-                }
-            }
-        }
-    }
-    // A flush empties the tracking table even with nobody tracking now.
-    if flushed {
-        crate::tracking::invalidate_all();
-    }
-    if tracking {
-        for (origin, keys) in written {
-            crate::tracking::invalidate(&keys, origin);
-        }
-    }
+    publish_writes(cmds, &responses, &untouched, origins);
     responses
+}
+
+/// After a run: break the WATCHes on what it wrote, on every worker, and send
+/// tracking clients their invalidations.
+fn publish_writes(
+    cmds: &[(Command, u8)],
+    responses: &[Response],
+    untouched: &[Vec<Vec<u8>>],
+    origins: &[u64],
+) {
+    let mut w = writes_of(cmds, responses, untouched, origins);
+    // What scripts' sub-commands wrote, recorded as they ran.
+    for (origin, target) in crate::scripting::take_writes() {
+        match target {
+            None => w.all = true,
+            Some((d, key)) => w.keys.push((d, key, Some(origin))),
+        }
+    }
+    w.publish();
+}
+
+/// What a run wrote, worked out from its commands and their replies: the
+/// WATCHes it breaks and what tracking clients are told. Worked out apart
+/// from being published so `sqlapi` can hold a logged database's writes back
+/// until the transaction that made them commits: published earlier, a WATCH
+/// taken in between would read the old value and never see it change.
+#[derive(Default)]
+pub(crate) struct Writes {
+    /// Databases whose flush epoch moves.
+    epochs: Vec<u8>,
+    /// Every WATCH breaks: a command whose keys cannot be listed.
+    all: bool,
+    /// Each key written, with the client to credit when tracking clients are
+    /// told (`None`: the command failed, which breaks WATCHes and tells no one).
+    keys: Vec<(u8, Vec<u8>, Option<u64>)>,
+    /// The tracking table empties.
+    flushed: bool,
+}
+
+pub(crate) fn writes_of(
+    cmds: &[(Command, u8)],
+    responses: &[Response],
+    untouched: &[Vec<Vec<u8>>],
+    origins: &[u64],
+) -> Writes {
+    let mut w = Writes::default();
+    for (i, (((cmd, db), resp), origin)) in cmds.iter().zip(responses).zip(origins).enumerate() {
+        if wrote_nothing(cmd, resp) {
+            continue;
+        }
+        let failed = matches!(resp, Response::Error(_));
+        match cmd {
+            Command::FlushDb { .. } => w.epochs.push(*db),
+            Command::FlushAll { .. } => w.epochs.extend(0..crate::commands::NUM_DBS as u8),
+            _ => {}
+        }
+        if matches!(cmd, Command::FlushDb { .. } | Command::FlushAll { .. }) && !failed {
+            w.flushed = true;
+        }
+        match watch_targets(cmd, *db) {
+            None => w.all = true,
+            Some(keys) => {
+                for (d, key) in keys {
+                    if d == *db && untouched.get(i).is_some_and(|u| u.contains(&key)) {
+                        continue;
+                    }
+                    w.keys.push((d, key, (!failed).then_some(*origin)));
+                }
+            }
+        }
+    }
+    w
+}
+
+impl Writes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.epochs.is_empty() && !self.all && self.keys.is_empty() && !self.flushed
+    }
+
+    pub(crate) fn append(&mut self, mut other: Writes) {
+        self.epochs.append(&mut other.epochs);
+        self.all |= other.all;
+        self.keys.append(&mut other.keys);
+        self.flushed |= other.flushed;
+    }
+
+    /// Break the WATCHes, on every worker, and tell tracking clients.
+    pub(crate) fn publish(self) {
+        let Some(watch_ctl) = crate::watch_state() else {
+            return;
+        };
+        let tracking = crate::server::tracking_active();
+        for db in &self.epochs {
+            crate::server::bump_flush_epoch(*db);
+        }
+        if self.all {
+            crate::watch::bump_all(watch_ctl);
+        }
+        // What each client wrote, for the tracking invalidations: grouped by
+        // client, so a transaction's BCAST messages carry all its keys, one
+        // message per prefix, as Redis sends them.
+        let mut written: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+        for (d, key, origin) in self.keys {
+            crate::watch::bump(watch_ctl, d, &key);
+            if let (true, Some(origin)) = (tracking, origin) {
+                match written.last_mut() {
+                    Some((o, keys)) if *o == origin => keys.push(key),
+                    _ => written.push((origin, vec![key])),
+                }
+            }
+        }
+        // A flush empties the tracking table even with nobody tracking now.
+        if self.flushed {
+            crate::tracking::invalidate_all();
+        }
+        if tracking {
+            for (origin, keys) in written {
+                crate::tracking::invalidate(&keys, origin);
+            }
+        }
+    }
 }
 
 /// A blocking try that found nothing wrote nothing; bumping its keys would

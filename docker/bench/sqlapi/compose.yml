@@ -1,0 +1,76 @@
+# The rig behind `mise run bench-sqlapi` (docker/bench/sqlapi.exs): the three
+# ways to reach pg_redis side by side, on the same pinned server.
+#
+#   pg_redis    the server under test: RESP on 6379, SQL on 5432
+#   postgrest   the Data API in front of it, as Supabase runs one: RPC calls
+#               to the functions docker/bench/sqlapi/api.sql defines
+#   load        redis-benchmark (RESP) and pgbench (SQL)
+#   http        the HTTP load generator (http.exs), no dependencies
+#
+# The server keeps docker/bench/compose.yml's CPUs and memory, so its numbers
+# compare with the main suite's. PostgREST gets CPUs of its own: on a Supabase
+# project it shares the database's machine, so the HTTP rows are a best case
+# for the database and the API's own cost shows in the `noop` baseline.
+x-server: &server
+  cpuset: "${BENCH_SERVER_CPUS:-0-3}"
+  mem_limit: 4g
+
+services:
+  pg_redis:
+    <<: *server
+    image: ${BENCH_IMAGE:-pg_redis:latest}
+    shm_size: 2g
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command: >
+      postgres
+        -c shared_preload_libraries=pg_redis
+        -c redis.listen_address=0.0.0.0
+        -c redis.password=bench
+        -c redis.workers=4
+        -c redis.maxmemory=1024MB
+        -c shared_buffers=1GB
+        -c max_wal_size=4GB
+        -c checkpoint_timeout=15min
+        -c max_connections=300
+    volumes:
+      - ../../postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./api.sql:/docker-entrypoint-initdb.d/02-api.sql:ro
+      - ./pgbench:/pgbench:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres && nc -z 127.0.0.1 6379"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  postgrest:
+    image: ${BENCH_POSTGREST_IMAGE:-public.ecr.aws/supabase/postgrest:v14.5}
+    cpuset: "${BENCH_API_CPUS:-4-7}"
+    depends_on:
+      pg_redis:
+        condition: service_healthy
+    environment:
+      PGRST_DB_URI: postgres://authenticator:postgres@pg_redis:5432/postgres
+      PGRST_DB_SCHEMAS: api
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_DB_POOL: "${BENCH_API_POOL:-20}"
+      PGRST_SERVER_PORT: "3000"
+
+  load:
+    image: postgres:17-alpine
+    cpuset: "${BENCH_LOAD_CPUS:-8-13}"
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./pgbench:/pgbench:ro
+
+  redis-load:
+    image: redis:7.2-alpine
+    cpuset: "${BENCH_LOAD_CPUS:-8-13}"
+    entrypoint: ["sleep", "infinity"]
+
+  http:
+    image: ${BENCH_ELIXIR_IMAGE:-elixir:1.20-otp-29}
+    cpuset: "${BENCH_LOAD_CPUS:-8-13}"
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./http.exs:/http.exs:ro

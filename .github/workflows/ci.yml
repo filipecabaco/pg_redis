@@ -517,6 +517,56 @@ jobs:
         if: failure()
         run: docker compose --profile parity-valkey logs
 
+  # Bytes per key of each collection shape on the memory engine, against
+  # docker/bench/memory-baseline.json. A gate, unlike the benchmarks below:
+  # allocator_allocated for a fixed workload on a fresh server is exact, the
+  # same on every run and every runner, so a change in it is the code's and
+  # not the machine's. Fails when a shape grows by more than the tolerance;
+  # a shape that shrank passes with a note to re-record the baseline
+  # (`mise run memory-baseline`). Both architectures, against one baseline:
+  # they measure the same bytes, and a leg that disagrees is a real
+  # difference worth seeing.
+  memory:
+    name: Memory per key (${{ matrix.arch }})
+    needs: [image]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Restore Docker layers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/.buildx-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-buildx-${{ hashFiles('Dockerfile', 'Cargo.toml', 'Cargo.lock', 'src/**', 'sql/**') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-buildx-
+
+      - name: Load postgres image from cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: pg_redis:latest
+          cache-from: type=local,src=/tmp/.buildx-cache
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "28"
+          elixir-version: "1.18"
+
+      # Writes its table to the job summary itself, pass or fail, and prints
+      # the server's logs if the measurement itself breaks.
+      - name: Measure bytes per key against the baseline
+        run: elixir docker/bench/memory_check.exs
+
   # Benchmarks: the pull request against main, published on the pull request
   # rather than buried in a log, in one comment that each run updates.
   #

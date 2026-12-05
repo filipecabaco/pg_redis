@@ -1397,6 +1397,7 @@ The test layers cover different code, and running one does not run the others.
 | End-to-end | `mise run e2e` | Everything: databases 0–7 in memory, 8–15 in tables, and moves between them |
 | Parity | `mise run parity` | Every reply, diffed against a real Redis, on both halves |
 | Acceptance | `mise run acceptance` | Redis's own Tcl test suite, on both halves |
+| Memory | `mise run memory-check` | Bytes per key of each collection shape on the memory engine, against a baseline |
 
 **The gap in the middle is the important one.** `cargo pgrx test` never reaches
 the memory engine: its tests run SQL against the tables directly and send no
@@ -1657,7 +1658,7 @@ running; only the assert-enabled build has to be compiled.
 
 ## 10. Continuous integration
 
-`.github/workflows/ci.yml` is nine jobs. Two are trivial and gate the rest, so
+`.github/workflows/ci.yml` is eleven jobs. Two are trivial and gate the rest, so
 a formatting mistake fails in seconds, before the full matrix runs:
 
 ```
@@ -1666,7 +1667,9 @@ Format    ─┴─> Clippy
                Test (pg15–pg18 × amd64, arm64)
                Build image (amd64, arm64) ──> E2E (amd64, arm64)
                                           ├─> Redis parity (amd64, arm64)
+                                          ├─> Memory per key (amd64, arm64)
                                           ├─> Showcases
+                                          ├─> Frameworks
                                           └─> Benchmarks (pull requests only)
 ```
 
@@ -1681,6 +1684,33 @@ container. When they each built it they started together, so none could reuse
 another's layer cache; now it is built once per architecture and the rest
 restore it warm. Every cache key carries `runner.arch`, so a leg never restores
 layers or a PostgreSQL build from the other architecture.
+
+**Memory per key is a gate; speed is not.** `Memory per key` runs
+`docker/bench/memory_check.exs`: the shapes of `bench-collections` (strings,
+counters, UUID keys, small and large hashes, sets, sorted sets and lists,
+defined once in `docker/bench/shapes.exs`), loaded into memory database 0 of a
+fresh server, and `INFO`'s `allocator_allocated` per key compared with
+`docker/bench/memory-baseline.json`. It fails when any shape grows by more than
+1%, and writes the table, baseline beside measurement, to the job summary.
+`used_memory` per key is shown too but never fails it. Unlike throughput the
+figure is exact: the same workload on a fresh server allocates the same bytes on
+every run, so the tolerance does not absorb noise, it only sets how small a
+growth is worth stopping a merge for (1% is one byte on a 94-byte counter, and
+any growth in a large collection, whose allocations move in 32-byte steps). A
+shape that shrank by more than 1% passes with a note to re-record the baseline,
+so the saving is locked in. It runs on both architectures against the one
+baseline: amd64 and arm64 allocate the same bytes per key for every shape
+(`used_memory` differs by 8 bytes per key on the hash-table and skip-list shapes,
+which is one reason it is not the gated figure).
+
+```bash
+mise run memory-check      # gate: this checkout against the committed baseline
+mise run memory-baseline   # re-record docker/bench/memory-baseline.json
+```
+
+Re-record the baseline in the change that is meant to move memory, and commit
+it with that change: the diff of the JSON, one shape per line, is the review of
+what the change costs or saves.
 
 CI reads the pgrx version from `Cargo.toml` and keeps no copy of its own,
 because the auto-update workflow's token is not allowed to rewrite a workflow

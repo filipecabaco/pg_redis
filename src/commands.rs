@@ -1478,6 +1478,19 @@ pub(crate) enum KeyDump {
     Stream(Vec<u8>),
 }
 
+/// `MEMORY USAGE` for a key whose `DUMP` payload is `payload` bytes long
+/// (`rdb::payload_len`), and what `redis.memory_top_keys` and
+/// `redis.memory_by_prefix` report for it.
+///
+/// An estimate, not an allocator measurement: neither backend can say what
+/// one key costs. The serialized payload tracks the data the key holds, and
+/// the constant stands in for the per-key bookkeeping Redis would count —
+/// enough for what clients use the number for, which is comparing keys and
+/// spotting big ones.
+pub(crate) fn memory_usage(key: &[u8], payload: usize) -> i64 {
+    48 + key.len() as i64 + payload as i64
+}
+
 /// Whether this database is served from shared memory rather than SQL. Both
 /// halves are reachable from one command only for `COPY`, which is the only one
 /// that has to ask.
@@ -4024,17 +4037,22 @@ impl Command {
                 None => Response::Null,
             },
 
-            // An estimate, not an allocator measurement: neither backend can
-            // say what one key costs. The serialized payload tracks the data
-            // the key holds, and the constant stands in for the per-key
-            // bookkeeping Redis would count — enough for what clients use the
-            // number for, which is comparing keys and spotting big ones.
-            Command::MemoryUsage { key } => match Self::dump_key(client, db, key) {
-                Some((dump, _)) => Response::Integer(
-                    48 + key.len() as i64 + crate::rdb::serialize(&dump).len() as i64,
-                ),
-                None => Response::Null,
-            },
+            // A memory key is measured in place, as `redis.memory_top_keys`
+            // measures it; a logged one from its rows.
+            Command::MemoryUsage { key } => {
+                let payload = match crate::storage::slot(db) {
+                    Some(slot) => crate::shm::with_db(slot, |m| m.payload_len(key))
+                        .ok()
+                        .flatten(),
+                    None => {
+                        Self::dump_key(client, db, key).map(|(d, _)| crate::rdb::payload_len(&d))
+                    }
+                };
+                match payload {
+                    Some(p) => Response::Integer(memory_usage(key, p)),
+                    None => Response::Null,
+                }
+            }
 
             Command::Restore {
                 key,

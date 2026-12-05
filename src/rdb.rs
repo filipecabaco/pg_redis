@@ -423,6 +423,153 @@ pub fn serialize(dump: &KeyDump) -> Vec<u8> {
     out
 }
 
+// ───────────────────────────── Measuring ────────────────────────────────────
+//
+// `MEMORY USAGE` is estimated from the length of the key's `DUMP` payload
+// (`commands::memory_usage`). These give that length without building the
+// payload, from a value's parts as they lie in place, so `redis.memory_*`
+// can size every key of a database without copying any of it. Each mirrors
+// a branch of `serialize`, and the unit tests hold them to it.
+
+/// The type byte, the version and the CRC around every payload.
+const ENVELOPE: usize = 1 + 2 + 8;
+
+/// The bytes `write_len` spends on `n`.
+fn len_len(n: u64) -> usize {
+    if n < 1 << 6 {
+        1
+    } else if n < 1 << 14 {
+        2
+    } else if n <= u32::MAX as u64 {
+        5
+    } else {
+        9
+    }
+}
+
+/// The bytes `write_string` spends on `n` bytes.
+fn string_len(n: usize) -> usize {
+    len_len(n as u64) + n
+}
+
+/// `serialize(dump).len()`, without serialising.
+pub fn payload_len(dump: &KeyDump) -> usize {
+    match dump {
+        KeyDump::String(v) => string_payload_len(v.len()),
+        KeyDump::List(items) => list_payload_len(items.iter().map(Vec::as_slice)),
+        KeyDump::Set(items, enc) => set_payload_len(items.iter().map(Vec::as_slice), *enc),
+        KeyDump::Hash(pairs, enc, at) => hash_payload_len(
+            pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (f, v))| (f.as_slice(), v.as_slice(), at.get(i).copied().unwrap_or(0))),
+            *enc,
+        ),
+        KeyDump::Zset(pairs, enc) => {
+            zset_payload_len(pairs.iter().map(|(m, s)| (m.as_slice(), *s)), *enc)
+        }
+        KeyDump::Stream(v) => stream_payload_len(v).0,
+    }
+}
+
+/// A string of `n` bytes.
+pub fn string_payload_len(n: usize) -> usize {
+    ENVELOPE + string_len(n)
+}
+
+/// A list of these items.
+pub fn list_payload_len<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> usize {
+    let (mut n, mut body) = (0u64, 0);
+    for item in items {
+        n += 1;
+        body += len_len(QUICKLIST_NODE_PLAIN) + string_len(item.len());
+    }
+    ENVELOPE + len_len(n) + body
+}
+
+/// A set of these members, in encoding `enc`. All three forms are measured
+/// in the one pass; `serialize` picks among them as here.
+pub fn set_payload_len<'a>(items: impl IntoIterator<Item = &'a [u8]>, enc: Enc) -> usize {
+    let (mut n, mut plain, mut packed) = (0u64, 0, LISTPACK_OVERHEAD);
+    // `intset_build`'s width: the narrowest that holds every member, `None`
+    // once one is not an integer.
+    let mut width = Some(2usize);
+    for item in items {
+        n += 1;
+        plain += string_len(item.len());
+        packed += listpack_entry_len(item);
+        width = width.and_then(|w| {
+            let v = crate::memdb::parse_stored_int(item)?;
+            Some(w.max(if i16::try_from(v).is_ok() {
+                2
+            } else if i32::try_from(v).is_ok() {
+                4
+            } else {
+                8
+            }))
+        });
+    }
+    match (enc, width) {
+        (Enc::Intset, Some(w)) => ENVELOPE + string_len(8 + w * n as usize),
+        (Enc::Listpack, _) => ENVELOPE + string_len(packed),
+        _ => ENVELOPE + len_len(n) + plain,
+    }
+}
+
+/// A hash of these fields, values and deadlines (ms, 0 for none), in
+/// encoding `enc`.
+pub fn hash_payload_len<'a>(
+    fields: impl IntoIterator<Item = (&'a [u8], &'a [u8], i64)>,
+    enc: Enc,
+) -> usize {
+    let (mut n, mut plain, mut packed, mut any_ttl) = (0u64, 0, LISTPACK_OVERHEAD, false);
+    for (f, v, at) in fields {
+        n += 1;
+        plain += string_len(f.len()) + string_len(v.len());
+        packed += listpack_entry_len(f) + listpack_entry_len(v);
+        any_ttl |= at > 0;
+    }
+    if any_ttl {
+        // `TYPE_HASH_2`: each field also carries its eight-byte deadline.
+        ENVELOPE + len_len(n) + plain + 8 * n as usize
+    } else if enc == Enc::Listpack {
+        ENVELOPE + string_len(packed)
+    } else {
+        ENVELOPE + len_len(n) + plain
+    }
+}
+
+/// A sorted set of these members and scores, in encoding `enc`.
+pub fn zset_payload_len<'a>(members: impl IntoIterator<Item = (&'a [u8], f64)>, enc: Enc) -> usize {
+    let (mut n, mut body) = (0u64, 0);
+    for (m, score) in members {
+        n += 1;
+        body += if enc == Enc::Listpack {
+            listpack_entry_len(m)
+                + listpack_entry_len(crate::commands::format_score(score).as_bytes())
+        } else {
+            string_len(m.len()) + 8
+        };
+    }
+    if enc == Enc::Listpack {
+        ENVELOPE + string_len(LISTPACK_OVERHEAD + body)
+    } else {
+        ENVELOPE + len_len(n) + body
+    }
+}
+
+/// A stream stored as `v` (`stream.rs`), and how many entries it has. The
+/// one value measured by writing it: its RDB form is rebuilt from the
+/// decoded stream, as `serialize` rebuilds it, and only that is counted.
+pub fn stream_payload_len(v: &[u8]) -> (usize, u64) {
+    let s = crate::stream::Stream::decode(v)
+        .expect("a stored stream decodes")
+        .to_rdb();
+    let mut out = Vec::new();
+    write_stream(&mut out, &s);
+    (ENVELOPE + out.len(), s.length)
+}
+
 // ───────────────────────────── Reading ──────────────────────────────────────
 
 /// A cursor over the payload body. Every read is bounds-checked and a `None`
@@ -991,6 +1138,65 @@ mod tests {
     fn crc64_matches_the_reference_check_value() {
         assert_eq!(crc64(b"123456789"), 0xe9c6d914c4b8d9ca);
         assert_eq!(crc64(b""), 0);
+    }
+
+    /// `payload_len` is the length `serialize` writes, for every type and
+    /// encoding, across the widths where a length prefix, an intset entry or
+    /// a listpack entry grows.
+    #[test]
+    fn payload_len_is_the_serialised_length() {
+        let sizes = [0usize, 1, 63, 64, 127, 128, 4095, 4096, 16_384, 70_000];
+        let blob = |n: usize| vec![b'x'; n];
+        let ints: Vec<Vec<u8>> = [
+            "0",
+            "-1",
+            "127",
+            "4095",
+            "-4096",
+            "32767",
+            "70000",
+            "-9000000",
+            "4294967296",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        let mut dumps = Vec::new();
+        for n in sizes {
+            dumps.push(KeyDump::String(blob(n)));
+            dumps.push(KeyDump::List(vec![blob(n), b"12".to_vec()]));
+        }
+        dumps.push(KeyDump::List(
+            (0..70).map(|i| i.to_string().into_bytes()).collect(),
+        ));
+        for k in 1..=ints.len() {
+            dumps.push(KeyDump::Set(ints[..k].to_vec(), Enc::Intset));
+        }
+        for enc in [Enc::Listpack, Enc::Hashtable, Enc::Intset] {
+            let mixed: Vec<Vec<u8>> = sizes.iter().map(|n| blob(*n)).chain(ints.clone()).collect();
+            dumps.push(KeyDump::Set(mixed.clone(), enc));
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = mixed
+                .iter()
+                .cloned()
+                .zip(ints.iter().cloned().cycle())
+                .collect();
+            dumps.push(KeyDump::Hash(pairs.clone(), enc, Vec::new()));
+            let mut at = vec![0; pairs.len()];
+            at[1] = 1_700_000_000_000;
+            dumps.push(KeyDump::Hash(pairs, enc, at));
+            dumps.push(KeyDump::Zset(
+                mixed
+                    .iter()
+                    .cloned()
+                    .zip([0.0, -1.5, 1e300, 3.0, f64::INFINITY, 0.1])
+                    .collect(),
+                enc,
+            ));
+        }
+        dumps.push(KeyDump::Stream(crate::stream::Stream::default().encode()));
+        for dump in &dumps {
+            assert_eq!(payload_len(dump), serialize(dump).len());
+        }
     }
 
     fn round_trips(dump: KeyDump) -> KeyDump {

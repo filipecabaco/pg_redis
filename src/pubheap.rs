@@ -51,6 +51,9 @@ struct Header {
     /// Bytes handed out by the allocator, and the most it has reached.
     used: AtomicUsize,
     peak: AtomicUsize,
+    /// What those allocations really take from the heap, each one's
+    /// `shm::chunk_bytes`.
+    allocated: AtomicUsize,
     /// Of `used`, what clients' first `REPLY_CHUNK` bytes of queued replies
     /// take: Redis holds those in each client's static buffer, which
     /// `used_memory` does not see grow.
@@ -132,6 +135,7 @@ pub fn startup() {
                 cap: heap_bytes(),
                 used: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
+                allocated: AtomicUsize::new(0),
                 in_reply_buffers: AtomicUsize::new(0),
                 lock: AtomicU8::new(0),
                 talc: UnsafeCell::new(talc),
@@ -271,6 +275,8 @@ unsafe impl Allocator for PubHeap {
         };
         match got {
             Some(p) => {
+                h.allocated
+                    .fetch_add(crate::shm::chunk_bytes(layout.size()), Ordering::Relaxed);
                 let now = h.used.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
                 h.peak.fetch_max(now, Ordering::Relaxed);
                 Ok(NonNull::slice_from_raw_parts(p, layout.size()))
@@ -293,6 +299,8 @@ unsafe impl Allocator for PubHeap {
             unsafe { (*h.talc.get()).deallocate(ptr.as_ptr(), layout) };
         }
         h.used.fetch_sub(layout.size(), Ordering::Relaxed);
+        h.allocated
+            .fetch_sub(crate::shm::chunk_bytes(layout.size()), Ordering::Relaxed);
     }
 }
 
@@ -301,6 +309,17 @@ unsafe impl Allocator for PubHeap {
 pub fn counted() -> usize {
     header().map_or(0, |h| {
         h.used
+            .load(Ordering::Relaxed)
+            .saturating_sub(h.in_reply_buffers.load(Ordering::Relaxed))
+    })
+}
+
+/// What the heap adds to `allocator_allocated`: the chunks it holds, less
+/// the same static-buffer bytes `counted` leaves out, so the two stay
+/// comparable and this one is never the smaller.
+pub fn counted_allocated() -> usize {
+    header().map_or(0, |h| {
+        h.allocated
             .load(Ordering::Relaxed)
             .saturating_sub(h.in_reply_buffers.load(Ordering::Relaxed))
     })
@@ -353,6 +372,7 @@ pub fn for_tests() {
                 cap: bytes,
                 used: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
+                allocated: AtomicUsize::new(0),
                 in_reply_buffers: AtomicUsize::new(0),
                 lock: AtomicU8::new(0),
                 talc: UnsafeCell::new(talc),

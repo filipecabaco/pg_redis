@@ -720,12 +720,31 @@ fn info_section(section: &str, conn: &Conn, data: &mut Data) -> String {
             // The memory engine's arena; the durable half's memory is
             // PostgreSQL's and not counted.
             let u = crate::shm::usage().unwrap_or_default();
+            // `used_memory` counts the bytes asked for; `allocator_allocated`
+            // what talc holds for them, each block's tag and its rounding to
+            // 32 bytes included (`shm::chunk_bytes`). Redis's
+            // `allocator_frag_*` compare jemalloc's active pages with its
+            // allocated bytes; talc has no pages to report, so here they
+            // compare allocated with used: what many small blocks cost a
+            // small budget. The arena has no RSS of its own to read either,
+            // so `used_memory_rss`, and `mem_fragmentation_*` (RSS over
+            // used) with it, take the allocator's figure: the least the
+            // arena keeps resident.
+            let (frag_ratio, frag_bytes) = if u.used == 0 {
+                (1.0, 0)
+            } else {
+                (
+                    u.allocated as f64 / u.used as f64,
+                    u.allocated as i64 - u.used as i64,
+                )
+            };
             lines.extend([
                 format!("used_memory:{}", u.used),
                 format!("used_memory_human:{}", human_bytes(u.used)),
-                format!("used_memory_rss:{}", u.used),
+                format!("used_memory_rss:{}", u.allocated),
                 format!("used_memory_peak:{}", u.peak),
                 format!("used_memory_peak_human:{}", human_bytes(u.peak)),
+                format!("allocator_allocated:{}", u.allocated),
                 "used_memory_lua:0".into(),
                 "used_memory_scripts:0".into(),
                 format!(
@@ -740,7 +759,10 @@ fn info_section(section: &str, conn: &Conn, data: &mut Data) -> String {
                     "maxmemory_policy:{}",
                     crate::config::get_str("maxmemory-policy")
                 ),
-                "mem_fragmentation_ratio:1.00".into(),
+                format!("allocator_frag_ratio:{frag_ratio:.2}"),
+                format!("allocator_frag_bytes:{frag_bytes}"),
+                format!("mem_fragmentation_ratio:{frag_ratio:.2}"),
+                format!("mem_fragmentation_bytes:{frag_bytes}"),
                 // No replication or AOF buffers are counted in the arena.
                 "mem_not_counted_for_evict:0".into(),
                 "mem_allocator:postgresql".into(),

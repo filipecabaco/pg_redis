@@ -20,6 +20,7 @@ mod fuzz;
 pub(crate) mod geo;
 pub(crate) mod hfe;
 pub(crate) mod hll;
+pub(crate) mod introspect;
 pub(crate) mod keystats;
 pub(crate) mod latency;
 pub(crate) mod lazyfree;
@@ -577,11 +578,7 @@ fn memory_deadlines(
 /// with its elements if asked; none when `db` is not in memory.
 fn memory_walk(db: i32, elements: bool) -> Vec<memdb::Copied> {
     let mut keys = Vec::new();
-    let slot = u8::try_from(db)
-        .ok()
-        .filter(|d| (*d as usize) < commands::NUM_DBS)
-        .and_then(storage::slot);
-    let mut cursor = slot.map(|s| (s, 0));
+    let mut cursor = memory_slot(db).map(|s| (s, 0));
     while let Some((slot, at)) = cursor {
         let (next, page) =
             shm::with_db(slot, |m| m.copy_page(at, 256, elements)).unwrap_or_else(|f| {
@@ -591,6 +588,16 @@ fn memory_walk(db: i32, elements: bool) -> Vec<memdb::Copied> {
         cursor = (next != 0).then_some((slot, next));
     }
     keys
+}
+
+/// The shared-memory slot serving database `db`; `None` when `db` is out of
+/// range or not in memory, which the `redis.memory_*` functions read as an
+/// empty database.
+pub(crate) fn memory_slot(db: i32) -> Option<usize> {
+    u8::try_from(db)
+        .ok()
+        .filter(|d| (*d as usize) < commands::NUM_DBS)
+        .and_then(storage::slot)
 }
 
 #[pg_extern(schema = "redis")]

@@ -7474,3 +7474,128 @@ describe("Redis commands from SQL (redis.exec, redis.pipeline)", () => {
 		}
 	});
 });
+
+describe("Memory introspection (INFO memory, redis.memory_top_keys, redis.memory_by_prefix, redis.info)", () => {
+	// Database 5: in memory by default, and no other test here writes it.
+	const DB = 5;
+	let c: RawRedis;
+	beforeAll(async () => {
+		c = await new RawRedis().connect();
+		await c.send("SELECT", String(DB));
+		await c.send("FLUSHDB");
+	});
+	afterAll(async () => {
+		await c.send("FLUSHDB");
+		c.close();
+	});
+
+	const field = (info: string, name: string) =>
+		Number(info.match(new RegExp(`^${name}:(-?[\\d.]+)\\r?$`, "m"))?.[1]);
+	const usage = async (key: string) => integerReply(await c.send("MEMORY", "USAGE", key));
+	const top = (n: number, db = DB) =>
+		sql`SELECT convert_from(key, 'UTF8') AS key, kind, bytes::int AS bytes, elements::int AS elements,
+		           expires_at_us::text AS expires_at_us
+		      FROM redis.memory_top_keys(${db}::int, ${n}::int)`;
+	const prefixes = (depth: number, db = DB) =>
+		sql`SELECT convert_from(prefix, 'UTF8') AS prefix, keys::int AS keys, bytes::int AS bytes
+		      FROM redis.memory_by_prefix(${db}::int, ':', ${depth}::int)`;
+
+	test("INFO memory reports what the allocator holds beside what was asked", async () => {
+		await c.send("SET", "mi:pad", "x".repeat(10_000));
+		// Small blocks are where the allocator's rounding shows.
+		for (let i = 0; i < 100; i++) await c.send("HSET", `mi:h:${i}`, "f", "v");
+		const info = (await c.bulk("INFO", "memory"))?.toString() ?? "";
+		const used = field(info, "used_memory");
+		const allocated = field(info, "allocator_allocated");
+		expect(used).toBeGreaterThan(0);
+		expect(allocated).toBeGreaterThanOrEqual(used);
+		// One snapshot: the derived fields are exactly the two compared.
+		expect(field(info, "allocator_frag_bytes")).toBe(allocated - used);
+		expect(Math.abs(field(info, "allocator_frag_ratio") - allocated / used)).toBeLessThan(0.006);
+		expect(field(info, "used_memory_rss")).toBe(allocated);
+		expect(field(info, "mem_fragmentation_ratio")).toBe(field(info, "allocator_frag_ratio"));
+		expect(field(info, "mem_fragmentation_bytes")).toBe(allocated - used);
+		// Each field once, as Redis prints it.
+		for (const f of ["allocator_allocated", "allocator_frag_ratio", "mem_fragmentation_ratio"]) {
+			expect(info.match(new RegExp(`^${f}:`, "gm"))?.length).toBe(1);
+		}
+		await c.send("FLUSHDB");
+	});
+
+	test("redis.info gives INFO as JSON, numbers as numbers", async () => {
+		await c.send("SET", "mi:k", "v");
+		const [{ i }] = await sql`SELECT redis.info('memory')::text AS i`;
+		const m = JSON.parse(i).memory;
+		expect(typeof m.used_memory).toBe("number");
+		expect(m.allocator_allocated).toBeGreaterThanOrEqual(m.used_memory);
+		expect(typeof m.allocator_frag_ratio).toBe("number");
+		expect(m.maxmemory_policy).toBe("noeviction");
+		const [{ k }] = await sql`SELECT redis.info('keyspace')::text AS k`;
+		expect(JSON.parse(k).keyspace[`db${DB}`]).toEqual({ keys: 1, expires: 0, avg_ttl: 0 });
+		const [{ all }] = await sql`SELECT redis.info()::text AS all`;
+		expect(Object.keys(JSON.parse(all))).toContain("server");
+		await c.send("FLUSHDB");
+	});
+
+	test("redis.memory_top_keys lists the largest keys first, sized as MEMORY USAGE sizes them", async () => {
+		await c.send("SET", "top:big", "x".repeat(20_000));
+		await c.send("RPUSH", "top:list", ...Array.from({ length: 500 }, (_, i) => `item-${i}`));
+		await c.send("HSET", "top:hash", "f", "v");
+		await c.send("SET", "top:ttl", "v", "EX", "100");
+		const rows = await top(3);
+		expect(rows.length).toBe(3);
+		expect(rows[0]).toMatchObject({ key: "top:big", kind: "string", elements: 20_000, expires_at_us: null });
+		expect(rows[1]).toMatchObject({ key: "top:list", kind: "list", elements: 500 });
+		for (let j = 1; j < rows.length; j++) expect(rows[j - 1].bytes).toBeGreaterThanOrEqual(rows[j].bytes);
+		for (const r of rows) expect(r.bytes).toBe(await usage(r.key));
+		const [ttl] = (await top(100)).filter((r: { key: string }) => r.key === "top:ttl");
+		expect(BigInt(ttl.expires_at_us)).toBeGreaterThan(BigInt(Date.now()) * 1000n);
+		expect((await top(0)).length).toBe(0);
+		await c.send("FLUSHDB");
+	});
+
+	test("redis.memory_by_prefix groups keys by namespace, the biggest group first", async () => {
+		await c.send("SET", "user:1:name", "ada");
+		await c.send("SET", "user:2:name", "bob");
+		await c.send("SET", "user:2:email", "bob@example.com");
+		await c.send("SET", "session:abc", "x".repeat(5_000));
+		await c.send("SET", "plain", "v");
+		const user1 = await usage("user:1:name");
+		const user2 = (await usage("user:2:name")) + (await usage("user:2:email"));
+		expect(await prefixes(1)).toEqual([
+			{ prefix: "session:", keys: 1, bytes: await usage("session:abc") },
+			{ prefix: "user:", keys: 3, bytes: user1 + user2 },
+			{ prefix: "plain", keys: 1, bytes: await usage("plain") },
+		]);
+		const deeper = await prefixes(2);
+		expect(deeper.find((r: { prefix: string }) => r.prefix === "user:2:")).toEqual({
+			prefix: "user:2:",
+			keys: 2,
+			bytes: user2,
+		});
+		expect(deeper.find((r: { prefix: string }) => r.prefix === "user:1:")?.keys).toBe(1);
+		await c.send("FLUSHDB");
+	});
+
+	test("a database not in memory reads as empty", async () => {
+		const logged = await new RawRedis().connect();
+		try {
+			await logged.send("SELECT", "8");
+			await logged.send("SET", "mi:logged", "v");
+			expect((await top(10, 8)).length).toBe(0);
+			expect((await prefixes(1, 8)).length).toBe(0);
+		} finally {
+			await logged.send("DEL", "mi:logged");
+			logged.close();
+		}
+	});
+
+	test("EXECUTE on them is not granted to PUBLIC", async () => {
+		const rows = await sql`
+			SELECT p.oid::regprocedure::text AS f, has_function_privilege('public', p.oid, 'EXECUTE') AS public
+			  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+			 WHERE n.nspname = 'redis' AND p.proname IN ('memory_top_keys', 'memory_by_prefix', 'info')`;
+		expect(rows.length).toBe(3);
+		for (const r of rows) expect(r.public).toBe(false);
+	});
+});

@@ -216,6 +216,31 @@ impl<A: Allocator + Clone> Value<A> {
         }
     }
 
+    /// The length of this value's `DUMP` payload, which `MEMORY USAGE`
+    /// estimates a key's size from, and its element count: a string's
+    /// length in bytes, a collection's members or fields (a hash's past
+    /// their deadline too, as they are still held), a stream's entries.
+    /// Read in place: nothing is copied but a stream, decoded to be measured.
+    pub fn measure(&self) -> (usize, u64) {
+        use crate::rdb;
+        match self {
+            Value::Str(v) => (rdb::string_payload_len(v.len()), v.len() as u64),
+            Value::Short { len, .. } => (rdb::string_payload_len(*len as usize), *len as u64),
+            Value::Int(n) => {
+                let len = n.to_string().len();
+                (rdb::string_payload_len(len), len as u64)
+            }
+            Value::List(l) => (rdb::list_payload_len(l.iter()), l.len() as u64),
+            Value::Set(s, enc) => (rdb::set_payload_len(s.keys(), *enc), s.len() as u64),
+            Value::Hash(h, enc, ttls) => (
+                rdb::hash_payload_len(h.iter().map(|(f, v)| (f, v, ttl_of(ttls, f))), *enc),
+                h.len() as u64,
+            ),
+            Value::Zset(z, enc) => (rdb::zset_payload_len(z.iter(), *enc), z.len() as u64),
+            Value::Stream(v) => rdb::stream_payload_len(v),
+        }
+    }
+
     /// A collection with nothing left in it, which Redis never keeps.
     fn is_empty_collection(&self) -> bool {
         match self {
@@ -235,6 +260,19 @@ pub struct Copied {
     pub kind: KeyKind,
     pub deadline: i64,
     pub elements: Vec<Element>,
+}
+
+/// A key's size, for `redis.memory_top_keys` and `redis.memory_by_prefix`:
+/// its name and what `MEMORY USAGE` would answer for it, without its data.
+pub struct Measured {
+    pub key: Vec<u8>,
+    pub kind: KeyKind,
+    /// Microseconds since the epoch, 0 for none.
+    pub deadline: i64,
+    /// `MEMORY USAGE`'s estimate.
+    pub bytes: i64,
+    /// As [`Value::measure`] counts them.
+    pub elements: u64,
 }
 
 /// One element: a string's value, a list's or set's member, a hash's field
@@ -762,6 +800,35 @@ impl<A: Allocator + Clone> Db<A> {
             });
         });
         (next, out)
+    }
+
+    /// A page of the live keys with their sizes, as `copy_page` reads them —
+    /// read-only, a key past its deadline skipped — but with no element
+    /// copied: only the names leave the lock.
+    pub fn measure_page(&self, cursor: u64, count: usize) -> (u64, Vec<Measured>) {
+        let now = now();
+        let mut out = Vec::new();
+        let next = self.keys.scan(cursor, count, |k, e| {
+            if e.expired(now) {
+                return;
+            }
+            let (payload, elements) = e.value.measure();
+            out.push(Measured {
+                key: k.to_vec(),
+                kind: e.value.kind(),
+                deadline: e.deadline(),
+                bytes: crate::commands::memory_usage(k, payload),
+                elements,
+            });
+        });
+        (next, out)
+    }
+
+    /// `MEMORY USAGE`'s payload length for `key`, measured in place; `None`
+    /// for a key that is not there. Reached as any read reaches a key, so one
+    /// past its deadline is removed on the way.
+    pub fn payload_len(&mut self, key: &[u8]) -> Option<usize> {
+        Some(self.entry(key)?.value.measure().0)
     }
 
     /// Up to `limit` keys, live or past their deadline.
@@ -2394,6 +2461,53 @@ mod tests {
                 .collect(),
             other => panic!("not an array: {other:?}"),
         }
+    }
+
+    /// Measured in place, a key's size is what serialising a copy of it
+    /// gives, so `MEMORY USAGE` and `redis.memory_top_keys` agree with what
+    /// `MEMORY USAGE` answered when it copied; and a page of sizes carries
+    /// each key's element count without copying any element.
+    #[test]
+    fn a_key_measured_in_place_is_its_dump_measured() {
+        let mut d = db();
+        let long = "y".repeat(300);
+        for line in [
+            "SET s:int 12345",
+            "SET s:short hello",
+            &format!("SET s:long {long}"),
+            "RPUSH l a b c 77",
+            "SADD si 1 2 70000",
+            "SADD sl a b c",
+            &format!("SADD sh {long} x"),
+            "HSET hl f v g 12",
+            &format!("HSET hh f {long}"),
+            "HSET ht f v g w",
+            "HPEXPIRE ht 100000 FIELDS 1 f",
+            "ZADD zl 1 a 2.5 b",
+            &format!("ZADD zs 1 {long} 2 c"),
+        ] {
+            run(&mut d, line);
+        }
+        let xadd = ["XADD", "x", "1-1", "f", "v"].map(|p| p.as_bytes().to_vec());
+        match Command::parse(xadd) {
+            Ok(Command::Stream(c)) => c.run(&mut d),
+            _ => panic!("XADD is a stream command"),
+        };
+        let (_, page) = d.measure_page(0, 1000);
+        assert_eq!(page.len(), 13);
+        for m in &page {
+            let (dump, _) = d.dump(&m.key).unwrap();
+            let want = crate::rdb::serialize(&dump).len();
+            assert_eq!(d.payload_len(&m.key), Some(want), "{:?}", m.key);
+            assert_eq!(m.bytes, crate::commands::memory_usage(&m.key, want));
+        }
+        let elements = |k: &[u8]| page.iter().find(|m| m.key == k).unwrap().elements;
+        assert_eq!(elements(b"s:long"), 300);
+        assert_eq!(elements(b"s:int"), 5);
+        assert_eq!(elements(b"l"), 4);
+        assert_eq!(elements(b"hh"), 1);
+        assert_eq!(elements(b"x"), 1);
+        assert_eq!(d.payload_len(b"none"), None);
     }
 
     #[test]

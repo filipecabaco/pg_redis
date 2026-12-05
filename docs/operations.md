@@ -199,6 +199,10 @@ table rows. The snapshot of a `memory+snapshot` database is the exception.
 
 ## Querying from SQL
 
+The views and tables below read and write the data directly. To run Redis commands from SQL
+instead, on any database whatever its policy, use `redis.exec` and `redis.pipeline`
+([Redis from SQL and HTTP](sql-api.md)).
+
 ### Views
 
 The views read every database's tables at once, with the database as the `db` column. Keys,
@@ -260,7 +264,6 @@ with the database number as the suffix, holding data only while that database's 
 taken as its bytes, so `WHERE key = 'user:1'` and `SET value = 'on'` work as written.
 
 | Table | Columns | Holds |
-
 |-------|---------|-------|
 | `redis.kv_N` | `key`, `value`, `expires_at` | Strings, with their expiry |
 | `redis.hash_N` | `key`, `field`, `value`, `seq` | Hashes, one row per field |

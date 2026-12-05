@@ -63,11 +63,51 @@ SELECT redis.set_policy(3, 'logged');
 
 See [Storage policies](STORAGE.md) for migration and snapshots.
 
+## Redis commands from SQL and HTTP
+
+`redis.exec` runs a Redis command from SQL and `redis.pipeline` runs several, on the same data
+the Redis port serves. On a `logged` database the write commits or rolls back with the caller's
+transaction. Through PostgREST or a Supabase Data API they give the store an HTTP interface. The
+functions are revoked from `PUBLIC`; grant a narrow function of your own instead.
+
+```sql
+SELECT redis.exec(ARRAY['SET', 'greeting', 'hello']);       -- "OK"
+SELECT redis.exec(ARRAY['INCR', 'visits'], 8);              -- 1, on database 8
+SELECT redis.pipeline('[["SET","a","1"],["INCR","a"]]');    -- [{"result": "OK"}, {"result": 2}]
+```
+
+See [Redis from SQL and HTTP](sql-api.md).
+
+## Memory
+
+Memory databases share `redis.maxmemory` (256 MB by default), with Redis's eight eviction
+policies. Values are stored compactly, the way Redis encodes them: small collections packed into
+one buffer, short strings and integers inside the key's entry, and keys and hash values of up to
+256 bytes in a byte buffer per page of keys. Counted in allocator bytes it still takes more than
+Redis: a set of 200 UUIDs takes about 15 KB against 11 KB in Redis 7.2, and a sorted set keeps
+each member twice ([measurements](IMPLEMENTATION.md#longer-strings-in-their-pages-bytes)).
+
+`INFO memory` reports `allocator_allocated` next to `used_memory`, and SQL shows which keys take
+the memory:
+
+```sql
+SELECT * FROM redis.memory_top_keys(0, 10);        -- the largest keys of database 0
+SELECT * FROM redis.memory_by_prefix(0, ':', 2);   -- keys and bytes per namespace
+SELECT redis.info('memory');                       -- INFO as jsonb
+```
+
+See [Where the memory goes](operations.md#where-the-memory-goes).
+
 ## Next steps
 
 - [Installation](installation.md): Docker, an existing server, or from source
 - [Configuration](configuration.md): GUC reference and worker tuning
+- [Examples](examples.md): caches, sessions joined with SQL, queues, streams, pub/sub into tables
+- [Frameworks](frameworks.md): eight frameworks run unchanged against pg_redis in CI
+- [Operating in production](operations.md): crashes, backups, memory, querying from SQL, security
 - [Storage policies](STORAGE.md): per-database storage, online migration, snapshots
+- [Redis from SQL and HTTP](sql-api.md): `redis.exec`, `redis.pipeline` and a REST API
 - [Commands](commands.md): supported Redis commands with behaviour notes
 - [Command coverage](command-coverage.md): full compatibility matrix
 - [Implementation](IMPLEMENTATION.md): architecture, the shared-memory backend, limits, testing, open work
+- [Parity roadmap](PARITY.md): how parity with Redis was closed, and why each decision was made

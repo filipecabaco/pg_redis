@@ -31,6 +31,29 @@ depending on `redis.maxmemory_policy`. Keys and values can be as long as Redis
 allows. See
 [Implementation](./docs/IMPLEMENTATION.md#3-the-shared-memory-backend).
 
+Values are stored compactly, the way Redis encodes them: small hashes, sets, sorted sets and
+lists packed into one buffer, short strings and integers inside the key's entry, and keys and
+hash values of up to 256 bytes in a byte buffer per page of keys. Counted in allocator bytes it
+still takes more than Redis: a set of 200 UUIDs takes about 15 KB against 11 KB in Redis 7.2,
+and a sorted set keeps each member twice. `INFO memory` reports `allocator_allocated`, and
+`redis.memory_top_keys(db, n)` and `redis.memory_by_prefix(db, separator, depth)` show from SQL
+which keys take the memory. See
+[Where the memory goes](./docs/operations.md#where-the-memory-goes).
+
+## Redis commands from SQL and HTTP
+
+`redis.exec` runs a Redis command from SQL and `redis.pipeline` runs several, on the same data
+the Redis port serves. On a `logged` database the write commits or rolls back with the caller's
+transaction. Through PostgREST or a Supabase Data API they give the store an HTTP interface. The
+functions are revoked from `PUBLIC`; grant a narrow function of your own instead. See
+[Redis from SQL and HTTP](./docs/sql-api.md).
+
+```sql
+SELECT redis.exec(ARRAY['SET', 'greeting', 'hello']);       -- "OK"
+SELECT redis.exec(ARRAY['INCR', 'visits'], 8);              -- 1, on database 8
+SELECT redis.pipeline('[["SET","a","1"],["INCR","a"]]');    -- [{"result": "OK"}, {"result": 2}]
+```
+
 ## Performance
 
 `memory` runs close to Redis; `memory+snapshot` keeps pace with it. `logged` reads stay fast,
@@ -74,9 +97,16 @@ The full documentation is at **[filipecabaco.github.io/pg_redis](https://filipec
 
 - [Installation](./docs/installation.md): requirements, building from source, enabling the extension
 - [Configuration](./docs/configuration.md): GUC reference, database selection, worker management
-- [Commands](./docs/commands.md): supported Redis commands
-- [Command coverage](./docs/command-coverage.md): full compatibility matrix
+- [Examples](./docs/examples.md): caches, sessions joined with SQL, queues, streams, pub/sub into tables
+- [Frameworks](./docs/frameworks.md): eight frameworks (Sidekiq, Rails, Celery, RQ, Django,
+  Laravel, Spring Boot, asynq) run unchanged against pg_redis in CI
+- [Operating in production](./docs/operations.md): crashes, backups, memory and where it goes,
+  querying from SQL, security
+- [Storage policies](./docs/STORAGE.md): per-database storage, online migration, snapshots
 - [Redis from SQL and HTTP](./docs/sql-api.md): `redis.exec` and `redis.pipeline`, and serving
   them over a REST API such as PostgREST
+- [Commands](./docs/commands.md): supported Redis commands
+- [Command coverage](./docs/command-coverage.md): full compatibility matrix
 - [Implementation](./docs/IMPLEMENTATION.md): architecture, storage backends, the shared-memory
   layout, pub/sub, WATCH, limits, performance, testing and CI
+- [Parity roadmap](./docs/PARITY.md): how parity with Redis was closed, and why

@@ -423,6 +423,9 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = NULL;
 "on"
 ```
 
+To send the command itself from SQL instead, on a memory database too, use `redis.exec`
+([Redis commands from SQL and HTTP](./sql-api.md)).
+
 ### Change where a database lives
 
 A database moves between policies while clients keep using it:

@@ -200,10 +200,13 @@ replies live in the shared code; the backends only store.
 ## Growable shared memory (phase 6)
 
 The memory engine no longer lives in fixed-size PostgreSQL hash tables. Each
-database is a `memdb::Db`: one dictionary from key to value, whose values are
-ordinary collections (a hash table for hashes and sets, a double-ended list
-for lists, a dictionary plus sorted blocks for sorted sets). Every buffer is
-allocated from one arena in PostgreSQL's main shared segment.
+database is a `memdb::Db`: one dictionary from key to value. A small hash,
+set, sorted set or list is packed into one buffer, as Redis packs it in a
+listpack; past that, values are ordinary collections (a hash table for hashes
+and sets, a chain of packed nodes for lists, a dictionary plus sorted blocks
+for sorted sets), and short strings and integers are held in the key's own
+entry ([The shared-memory backend](IMPLEMENTATION.md#3-the-shared-memory-backend)).
+Every buffer is allocated from one arena in PostgreSQL's main shared segment.
 
 - **Grows with the data, up to `redis.maxmemory`.** The arena is reserved at
   startup at `redis.maxmemory` plus headroom, but the operating system backs
@@ -224,7 +227,8 @@ allocated from one arena in PostgreSQL's main shared segment.
   `CONFIG SET maxmemory` lowers the limit at runtime, `CONFIG GET maxmemory`
   and `INFO memory` report it, and `used_memory` is the arena's real use:
   the bytes asked of it, with `allocator_allocated` beside it for what the
-  allocator holds for them (see "Where the memory goes" in operations.md).
+  allocator holds for them
+  ([Where the memory goes](operations.md#where-the-memory-goes)).
 - **One lock per command.** A memory command takes its database's lock once
   and holds it for the type check and the whole operation, so no other worker
   can interleave. The fixed tables locked once per table touched. Scripts,

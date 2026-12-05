@@ -529,8 +529,10 @@ this is how it is put together.
 ### One database, one dictionary
 
 A `memdb::Db` is a dictionary from key to `Entry { value, deadline }`. The
-value is one of six variants: a string's bytes, a stream's serialised bytes, a
-list, a hash, a set or a sorted set. One key holds one value, so `WRONGTYPE`
+value is a string (held in the value up to 46 bytes, as the number when it is
+a canonical integer, or in an allocation: [Keys and values](#keys-and-values)),
+a stream's serialised bytes, a list, a hash, a set or a sorted set. One key
+holds one value, so `WRONGTYPE`
 is a match on the variant and replacing a key of another type (`SET` over a
 list) is an ordinary insert.
 
@@ -548,7 +550,7 @@ tested without PostgreSQL.
 
 ### Packed collections
 
-A `Dict` spends, per element, a 64-bit hash, an index slot and one allocation
+A `Dict` spent, per element, a 64-bit hash, an index slot and one allocation
 for the key and another for the value: over a hundred bytes before the data. A
 hash of five short fields cost 775 bytes where Redis spends 161. So while a
 collection is small enough that Redis would keep it packed, pg_redis does too:
@@ -602,6 +604,14 @@ both sides of them, against `main` and Redis. From its first run
 | list, 5 items | 429 | 181 | 113 |
 | set, 200 strings (a hash table) | 11,541 | 11,564 | 6,320 |
 
+Speed did not move. Measured run against run, the two builds differed by up to
+13% either way on the same command, which is the rig's noise; interleaved, five
+rounds of each alternating, the medians differed by 3% or less on the
+commands most exposed: `SISMEMBER` on a packed set (+3%), `HSET` (-3%) and
+`HGET` (0%) on a hash past its packing, which now sits behind a box, and
+`ZSCORE` on a packed sorted set (+0.5%). Measure a change here interleaved, not
+as two runs.
+
 What was left between a small collection and Redis after packing was the key
 itself, and the values beside it: the next section.
 
@@ -621,11 +631,14 @@ its own. Five changes, none of them unsafe and none visible to a client:
   resize without re-hashing. It now re-hashes on a resize and on a removal,
   and hashbrown's control bytes keep the seven bits a probe filters on: eight
   bytes a slot for an extra SipHash per resize step and per removal.
-- **Short byte strings in place** (`dict::Key`): a key, a hash field or value
-  past packing, a sorted set member and a large list's element of up to 22
-  bytes is held in its 24-byte slot; a longer one in an allocation of exactly
-  its length. Before, every one was a 24-byte `Vec` header and an allocation
-  of its own, which the arena's allocator rounds up to 32 bytes.
+- **Short byte strings in place** (`dict::Str` in a `Dict`, `dict::Key` in a
+  sorted set's ordered blocks): a key, a hash field or value past packing and
+  a sorted set member of up to 22 bytes is held in its 24-byte slot; a longer
+  one went in an allocation of exactly its length (up to 256 bytes they have
+  since moved into their page's bytes:
+  [below](#longer-strings-in-their-pages-bytes)). Before, every one was a
+  24-byte `Vec` header and an allocation of its own, which the arena's
+  allocator rounds up to 32 bytes.
 - **Strings in the value** (`db.rs`). A string of up to 46 bytes lives in the
   key's 48-byte `Value` (`Value::Short`), as Redis embeds one of up to 44 in
   its object; a string that is an integer in its canonical spelling is held as
@@ -707,14 +720,6 @@ in its `Dict` (now in page bytes) and in its ordered blocks (inline up to 22
 bytes, an allocation of its own past that). That copy is most of what is
 left against Redis on sorted sets of long members.
 
-Speed did not move. Measured run against run, the two builds differed by up to
-13% either way on the same command, which is the rig's noise; interleaved, five
-rounds of each alternating, the medians differed by 3% or less on the
-commands most exposed: `SISMEMBER` on a packed set (+3%), `HSET` (-3%) and
-`HGET` (0%) on a hash past its packing, which now sits behind a box, and
-`ZSCORE` on a packed sorted set (+0.5%). Measure a change here interleaved, not
-as two runs.
-
 ### Pops and random members
 
 A pop or a random draw costs what it costs in Redis whatever the
@@ -733,7 +738,9 @@ collection's size:
   find their rank through the Fenwick tree. All three used to walk every
   block, reading each one's last entry: one cache miss per block, 4,000 to
   8,000 of them in a sorted set of a million members.
-- **`LPOP` and `RPOP`** were already O(1) on the deque.
+- **`LPOP` and `RPOP`** touch only the node at their end of a large list's
+  chain (`pack::Chain`). At the head, that moves the rest of the node down,
+  up to 8 KB, as in Redis's quicklist ([Keys and values](#keys-and-values)).
 
 **Shared memory.** The Fenwick tree is one `usize` per block, kept beside the
 block in the block array, in the arena, so it is counted against
@@ -746,7 +753,9 @@ string's included, is as large as it is. A first version with its own `Vec`
 added 24 bytes to every key, and that was enough to move the e2e test of
 `allkeys-lru`: lowering `maxmemory` by a quarter of what 1,000 strings took
 evicted more of them, as the dictionary's entry array, which eviction does not
-shrink, was a larger share of it. A unit test pins `ZSet`'s size. A block's
+shrink, was a larger share of it. A unit test pins `ZSet`'s size. (A sorted
+set past its packing is now boxed ([Packed collections](#packed-collections)),
+so `ZSet`'s size no longer sets every key's, but the test still holds it.) A block's
 split or removal rebuilds the tree in place in O(blocks), once per 128 or more
 inserts or removals into that block, about as often as the block array itself
 shifts. `ZSet::insert` allocates everything it needs (the entry's bytes, room
@@ -760,7 +769,10 @@ agreeing.
 hash key, the limit, the use counters, one LWLock per database and one for
 the allocator, and the sixteen `Db`s) followed by the heap, which talc
 manages. `Shm` is a zero-sized handle: allocating takes the allocator lock,
-asks talc, and counts the bytes.
+asks talc, and counts the bytes asked for (INFO's `used_memory`) and what talc
+took for them, the length plus an 8-byte tag rounded up to 32 (`shm::chunk_bytes`,
+INFO's `allocator_allocated`; see
+[Where the memory goes](operations.md#where-the-memory-goes)).
 
 The region is `redis.maxmemory` plus headroom, reserved when PostgreSQL
 starts. The operating system backs a page of it only when it is first
@@ -812,9 +824,9 @@ keyspace notifications or tracking want them.
 matched against Valkey 9.2.1) have deadlines of their own, in milliseconds. A
 hash keeps them in a box beside its fields: a dictionary from field to
 deadline and a lower bound on the soonest. A hash without one holds a null
-pointer there, which fits in the room `Value` already gives a sorted set, so
-a value is 104 bytes and a keyspace entry 120 with or without the feature (a
-unit test pins both). A field past its deadline stays, as in Valkey: every
+pointer there, which fits in the 48 bytes a `Value` takes anyway, so a value
+is 48 bytes and a keyspace entry 64 with or without the feature (a unit test
+pins both). A field past its deadline stays, as in Valkey: every
 read skips it (`hfe::visible`), but `HLEN` counts it, the hash exists while it
 holds one, and `COPY`, `RENAME` and `DUMP` carry it. Each database keeps the
 keys of the hashes that have field deadlines, Valkey's
@@ -1133,8 +1145,8 @@ client get `BUSY`, on every worker, until it ends or `SCRIPT KILL` /
   skipped. A Redis cursor carries its whole state, so any of them resumes.
 - **A list that shrinks reports `listpack` sooner.** Redis converts a list
   from quicklist back to listpack only once it is down to one node of half the
-  size limit. pg_redis does not keep quicklist nodes, and reports `listpack`
-  as soon as the elements fit one node.
+  size limit. pg_redis works the encoding out from the elements, not from the
+  nodes it keeps, and reports `listpack` as soon as they fit one node.
 
 ---
 

@@ -107,7 +107,7 @@ The limits that apply only to databases in memory are described once, in
 | `RENAMENX` |  |
 | `COPY` | `DB` may name a database on the other storage half |
 | `OBJECT` | `ENCODING` reports the encoding Redis would use. `IDLETIME` and `FREQ` read Redis's 24-bit access field, with its errors under the wrong policy; on a `logged` database from a lossy table in shared memory. `REFCOUNT` is 2147483647 for a shared small integer, else 1 |
-| `MEMORY` | `USAGE` only, an estimate from the key's serialised size; `SAMPLES` accepted and ignored |
+| `MEMORY` | `USAGE` is an estimate: the length of the key's `DUMP` payload plus the key's length plus 48, worked out in place on a memory database, the same number `redis.memory_top_keys` gives ([Where the memory goes](operations.md#where-the-memory-goes)); `SAMPLES` accepted and ignored. `DOCTOR`, `PURGE` and `MALLOC-STATS` answer as a server with nothing to report; `STATS` answers every field as 0 |
 | `DBSIZE` | Counts keys of every type |
 | `FLUSHDB` | Runs immediately either way; `ASYNC` counts its keys in `lazyfreed_objects`, as Redis does |
 | `FLUSHALL` | The same, over all sixteen databases, the durable half included |

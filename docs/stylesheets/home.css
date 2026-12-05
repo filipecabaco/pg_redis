@@ -492,7 +492,8 @@
 
 /* Install */
 
-.md-typeset .pr-install {
+.md-typeset .pr-install,
+.md-typeset .pr-sqlapi {
   display: grid;
   grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
   gap: 2rem;
@@ -591,6 +592,7 @@
 @media (max-width: 52em) {
   .pr-hero__grid,
   .md-typeset .pr-install,
+  .md-typeset .pr-sqlapi,
   .md-typeset .pr-move,
   .md-typeset .pr-memory,
   .md-typeset .pr-diff__grid {

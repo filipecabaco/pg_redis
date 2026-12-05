@@ -1004,8 +1004,7 @@ impl<A: Allocator + Clone> Db<A> {
         } else {
             j
         };
-        let (k, _) = self.keys.remove_at(i);
-        Some(k.to_vec())
+        Some(self.keys.take_at(i).0)
     }
 
     fn members_of(&self, keys: &[Vec<u8>], now: i64) -> Vec<Option<MemSet<'_, A>>> {
@@ -1248,8 +1247,8 @@ impl<A: Allocator + Clone> Store for Db<A> {
             match self.keys.at(i) {
                 Some((k, e)) if !e.expired(now) => return Ok(Some(k.to_vec())),
                 _ => {
-                    let (k, _) = self.keys.remove_at(i);
-                    REAPED.with_borrow_mut(|r| r.push(k.to_vec()));
+                    let (k, _) = self.keys.take_at(i);
+                    REAPED.with_borrow_mut(|r| r.push(k));
                 }
             }
         }

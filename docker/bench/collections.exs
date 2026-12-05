@@ -78,6 +78,24 @@ defmodule Shapes do
   def gen("list, 2000 items"),
     do: ~S[printf "RPUSH k:%d", i; for (j = 0; j < 2000; j++) printf " job-%06d", j; printf "\n"]
 
+  # Keys and members of a UUID's length, as real ones are: past what an entry holds in
+  # place (22 bytes), so they show what a long string costs.
+  def gen("string, uuid key"),
+    do: ~S[printf "SET k:%d:session:7f1c2a90-55e3-4c1b-9d2e-4a5b6c7d8e9f v%d\n", i, i]
+
+  def gen("set, 200 uuid members"),
+    do: ~S[printf "SADD k:%d", i; for (j = 0; j < 200; j++) printf " 7f1c2a90-55e3-4c1b-9d2e-%012d", j; printf "\n"]
+
+  def gen("hash, 200 fields, 40-byte values"),
+    do: ~S[printf "HSET k:%d", i; for (j = 0; j < 200; j++) printf " field:%d value-%034d", j, j; printf "\n"]
+
+  def gen("sorted set, 200 uuid members"),
+    do: ~S[printf "ZADD k:%d", i; for (j = 0; j < 200; j++) printf " %d 7f1c2a90-55e3-4c1b-9d2e-%012d", j, j; printf "\n"]
+
+  # The key OBJECT ENCODING is asked about.
+  def probe("string, uuid key"), do: "k:1:session:7f1c2a90-55e3-4c1b-9d2e-4a5b6c7d8e9f"
+  def probe(_), do: "k:1"
+
   def all,
     do: [
       {"string", 100_000},
@@ -92,7 +110,11 @@ defmodule Shapes do
       {"string, 20 bytes", 100_000},
       {"hash, 200 fields", 2_000},
       {"sorted set, 200 members", 2_000},
-      {"list, 2000 items", 200}
+      {"list, 2000 items", 200},
+      {"string, uuid key", 100_000},
+      {"set, 200 uuid members", 2_000},
+      {"hash, 200 fields, 40-byte values", 2_000},
+      {"sorted set, 200 uuid members", 2_000}
     ]
 end
 
@@ -106,11 +128,27 @@ median = fn vs ->
   Enum.at(s, div(length(s), 2))
 end
 
+# INFO memory's used_memory, and allocator_allocated: what the allocator holds for it,
+# its rounding and tags included. Redis's used_memory already counts jemalloc's rounding;
+# pg_redis's counts the bytes asked for, so allocator_allocated is the figure to set beside
+# Redis's. A build without the field reports nil for it.
 used = fn image, host ->
-  Rig.cli(image, host, ["info", "memory"])
-  |> then(&Regex.run(~r/used_memory:(\d+)/, &1))
-  |> Enum.at(1)
-  |> String.to_integer()
+  info = Rig.cli(image, host, ["info", "memory"])
+
+  field = fn name ->
+    case Regex.run(~r/^#{name}:(\d+)/m, info) do
+      [_, n] -> String.to_integer(n)
+      nil -> nil
+    end
+  end
+
+  %{used: field.("used_memory"), allocated: field.("allocator_allocated")}
+end
+
+per_key = fn
+  nil, _, _ -> nil
+  _, nil, _ -> nil
+  after_, before, count -> div(after_ - before, count)
 end
 
 # Bytes per key for each shape, and the encoding a key of it has.
@@ -122,8 +160,14 @@ memory = fn image, host ->
     awk = "awk 'BEGIN{for (i = 0; i < #{count}; i++) { #{Shapes.gen(shape)} }}'"
     Rig.sh(image, "#{awk} | redis-cli -h #{host} -a bench --no-auth-warning -n 0 --pipe > /dev/null")
     after_ = used.(image, host)
-    enc = Rig.cli(image, host, ["object", "encoding", "k:1"]) |> String.trim()
-    {shape, %{bytes_per_key: div(after_ - before, count), encoding: enc}}
+    enc = Rig.cli(image, host, ["object", "encoding", Shapes.probe(shape)]) |> String.trim()
+
+    {shape,
+     %{
+       bytes_per_key: per_key.(after_.used, before.used, count),
+       allocated_per_key: per_key.(after_.allocated, before.allocated, count),
+       encoding: enc
+     }}
   end
   |> Map.new()
 end
@@ -142,7 +186,11 @@ speed_tests = [
   {"ZADD, 5-member sorted sets", "ZADD z:__rand_int__ 1 a 2 b 3 c 4 d 5 e", nil},
   {"ZSCORE, 5-member sorted sets", "ZSCORE z:__rand_int__ c", nil},
   {"SET, strings", "SET k:__rand_int__ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", nil},
-  {"GET, strings", "GET k:__rand_int__", nil}
+  {"GET, strings", "GET k:__rand_int__", nil},
+  {"SET, uuid keys", "SET session:7f1c2a90-55e3-4c1b-9d2e-__rand_int__ v", nil},
+  {"GET, uuid keys", "GET session:7f1c2a90-55e3-4c1b-9d2e-__rand_int__", nil},
+  {"DEL, uuid keys", "DEL session:7f1c2a90-55e3-4c1b-9d2e-__rand_int__", nil},
+  {"HSET, one large hash, 40-byte values", "HSET bigv field:__rand_int__ value-0000000000000000000000000000000000", nil}
 ]
 
 bench = fn image, host, cmd ->
@@ -222,15 +270,22 @@ md =
     "# Collections: memory and speed\n",
     "#{meta.started_at}, commit #{meta.commit}. Server on CPUs #{meta.server_cpus}, load on #{meta.load_cpus}. " <>
       "Speed: redis-benchmark, 50 clients, #{n} requests, median of #{reps}.\n",
-    "## Bytes per key (encoding)\n",
+    "## Bytes per key, as the allocator holds them (encoding)\n",
+    "INFO's allocator_allocated: the bytes asked for plus the allocator's rounding and tags. " <>
+      "Redis's used_memory is this figure; \"n/a\" is a build that does not report it.\n",
     head.("shape")
   ] ++
     for {shape, _} <- Shapes.all() do
       "| #{shape} | " <>
         Enum.map_join(cols, " | ", fn c ->
           m = results[c].memory[shape]
-          "#{m.bytes_per_key} (#{m.encoding})"
+          "#{m.allocated_per_key || "n/a"} (#{m.encoding})"
         end) <> " |"
+    end ++
+    ["\n## Bytes per key, used_memory\n", head.("shape")] ++
+    for {shape, _} <- Shapes.all() do
+      "| #{shape} | " <>
+        Enum.map_join(cols, " | ", fn c -> "#{results[c].memory[shape].bytes_per_key}" end) <> " |"
     end ++
     ["\n## Requests per second (p99 ms)\n", head.("command")] ++
     for {label, _, _} <- speed_tests do

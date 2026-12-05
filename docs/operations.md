@@ -101,6 +101,65 @@ ALTER SYSTEM SET redis.pubsub_memory = '256MB';
 `redis.maxmemory` and `redis.pubsub_memory` need a restart to change. `CONFIG SET maxmemory` can
 lower the limit at runtime, and raise it again up to `redis.maxmemory`.
 
+### Where the memory goes
+
+`INFO memory` reports two totals for both regions together:
+
+| Field | What it counts |
+|-------|----------------|
+| `used_memory` | The bytes the data asked for. This is what `maxmemory` is checked against. |
+| `allocator_allocated` | The bytes the allocator really holds for them. Each block also takes an 8-byte tag and is rounded up to a multiple of 32 bytes, so a 1-byte block takes 32 and a 25-byte block takes 64. |
+| `allocator_frag_ratio`, `allocator_frag_bytes` | `allocator_allocated` divided by `used_memory`, and the difference between them: what small blocks cost on top of the data. |
+| `used_memory_rss`, `mem_fragmentation_ratio`, `mem_fragmentation_bytes` | The same figures. The shared regions have no resident size of their own to read, so `allocator_allocated` stands in for it. It is the least they keep resident. |
+
+Redis computes `allocator_frag_*` from jemalloc's active pages, so the numbers are not directly
+comparable with a Redis server's. A ratio well above 1 means many small values. Keeping them in
+fewer, larger keys, such as fields of one hash instead of one string key each, wastes less.
+
+Three functions show which keys take the memory. The first two read a `memory` or
+`memory+snapshot` database a page of keys at a time, as `redis.memory_keys` does, but they don't
+copy any values. A database that isn't in memory returns no rows.
+
+```sql
+-- The 20 largest keys of database 0: key, kind, bytes, elements, expires_at_us
+SELECT * FROM redis.memory_top_keys(0);
+SELECT * FROM redis.memory_top_keys(0, 100);
+
+-- Keys and bytes per namespace, largest first: 'user:' at depth 1, 'user:42:' at depth 2
+SELECT convert_from(prefix, 'UTF8'), keys, bytes FROM redis.memory_by_prefix(0);
+SELECT * FROM redis.memory_by_prefix(0, ':', 2);
+
+-- INFO as jsonb: {"memory": {"used_memory": 1048576, ...}, ...}
+SELECT redis.info('memory') -> 'memory' ->> 'allocator_frag_ratio';
+SELECT redis.info();  -- the default sections, as INFO with no argument
+```
+
+- **`bytes` is the `MEMORY USAGE` value**, an estimate rather than an allocator measurement: the
+  length of the key's `DUMP` payload plus the key's length plus 48. Both read the key in place,
+  so the function and the command always return the same number.
+- **`elements`** is a string's length in bytes, the number of members or fields in a collection
+  (counting hash fields past their TTL, which still take memory), or the number of entries in a
+  stream.
+- **`memory_top_keys`** keeps only the `n` largest keys while it reads, so it is cheap at any
+  database size. Keys of equal size are sorted by name.
+- **`memory_by_prefix`** groups a key by everything up to and including its `depth`-th
+  separator. A key with fewer separators is grouped up to its last one: `user:42` is in `user:`
+  at depth 2. A key with no separator is a group of its own. The separator stays in the prefix,
+  so a key named `user` is not grouped with `user:`.
+- **`redis.info(section)`** runs INFO with the arguments INFO takes, such as a section, `all`,
+  `everything`, or several separated by spaces. It returns one object per section. Numbers are
+  JSON numbers, a value made of `name=value` pairs (`db0:keys=1,expires=0,avg_ttl=0`, a
+  `cmdstat_*` line) is an object, and anything else is a string.
+
+These functions read every key of a database or describe the whole server, so `EXECUTE` on them
+is revoked from `PUBLIC`. Grant it to the roles that monitor the server:
+
+```sql
+GRANT EXECUTE ON FUNCTION redis.memory_top_keys(int, int),
+                          redis.memory_by_prefix(int, text, int),
+                          redis.info(text) TO monitoring;
+```
+
 ## The cost of logged databases
 
 A `logged` database stores its data in WAL-logged tables, and every command runs through SQL:

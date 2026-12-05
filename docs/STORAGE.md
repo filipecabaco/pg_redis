@@ -222,7 +222,9 @@ allocated from one arena in PostgreSQL's main shared segment.
   the limit, at least 32 MB) is what it overshoots into. A `logged`
   database is never evicted: it is bounded by disk.
   `CONFIG SET maxmemory` lowers the limit at runtime, `CONFIG GET maxmemory`
-  and `INFO memory` report it, and `used_memory` is the arena's real use.
+  and `INFO memory` report it, and `used_memory` is the arena's real use:
+  the bytes asked of it, with `allocator_allocated` beside it for what the
+  allocator holds for them (see "Where the memory goes" in operations.md).
 - **One lock per command.** A memory command takes its database's lock once
   and holds it for the type check and the whole operation, so no other worker
   can interleave. The fixed tables locked once per table touched. Scripts,

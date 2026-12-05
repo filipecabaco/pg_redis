@@ -28,6 +28,11 @@ serves: a key set from SQL is read by a Redis client at once, and the other way 
 `db` is the Redis database, 0 to 15. A pipeline's commands are an array of arrays, each
 argument a JSON string or number: `[["SET","k",1],["GET","k"]]`.
 
+`INFO` needs a connection, so it can't be sent through `redis.exec`. Use `redis.info(section)`,
+which returns it as `jsonb`. It is described with `redis.memory_top_keys` and
+`redis.memory_by_prefix` under
+[Where the memory goes](operations.md#where-the-memory-goes).
+
 ### Replies
 
 | Redis reply | JSON |

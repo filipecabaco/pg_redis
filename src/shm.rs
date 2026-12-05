@@ -69,6 +69,9 @@ struct Arena {
     /// Bytes handed out by the allocator, and the most it has reached.
     used: AtomicUsize,
     peak: AtomicUsize,
+    /// What those allocations really take from the heap: each one's
+    /// [`chunk_bytes`]. INFO's `allocator_allocated`.
+    allocated: AtomicUsize,
     seed: Seed,
     alloc_lock: *mut pg_sys::LWLock,
     db_locks: [*mut pg_sys::LWLock; NUM_SLOTS],
@@ -168,6 +171,7 @@ pub fn startup() {
                 limit: AtomicUsize::new(limit_bytes()),
                 used: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
+                allocated: AtomicUsize::new(0),
                 seed,
                 alloc_lock: lock(NUM_SLOTS),
                 db_locks: std::array::from_fn(lock),
@@ -191,9 +195,13 @@ pub fn attach() {
 /// What INFO memory reports.
 #[derive(Default, Clone, Copy)]
 pub struct Usage {
+    /// The bytes asked for: `used_memory`.
     pub used: usize,
     pub peak: usize,
     pub limit: usize,
+    /// The bytes the allocator holds for them, its per-block overhead and
+    /// rounding included: `allocator_allocated`. Never less than `used`.
+    pub allocated: usize,
 }
 
 pub fn usage() -> Option<Usage> {
@@ -203,7 +211,24 @@ pub fn usage() -> Option<Usage> {
         used,
         peak: a.peak.fetch_max(used, Ordering::Relaxed).max(used),
         limit: a.limit.load(Ordering::Relaxed),
+        // Read apart from `used`, so a block freed between the two reads
+        // could otherwise show the allocator holding less than was asked.
+        allocated: (a.allocated.load(Ordering::Relaxed) + crate::pubheap::counted_allocated())
+            .max(used),
     })
+}
+
+/// What talc 5 really takes from its heap for an allocation of `size`
+/// bytes: the request and the word-sized tag every chunk ends in, rounded up
+/// to its 32-byte unit (`required_chunk_size` in talc's `base/chunk.rs`). A
+/// one-byte block costs 32; a 24-byte one, 32; a 25-byte one, 64.
+///
+/// Alignment does not change it: talc places a block whose alignment is
+/// past the unit at the first aligned address in a gap, and the room it
+/// skipped stays a free gap of its own, not part of the block.
+pub fn chunk_bytes(size: usize) -> usize {
+    const TAG: usize = std::mem::size_of::<usize>();
+    (size + TAG).next_multiple_of(talc::base::CHUNK_UNIT)
 }
 
 /// What the server has allocated, as Redis's `used_memory` counts it: the
@@ -304,6 +329,8 @@ unsafe impl Allocator for Shm {
         };
         match got {
             Some(p) => {
+                a.allocated
+                    .fetch_add(chunk_bytes(layout.size()), Ordering::Relaxed);
                 let now = a.used.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
                 a.peak.fetch_max(now, Ordering::Relaxed);
                 Ok(NonNull::slice_from_raw_parts(p, layout.size()))
@@ -327,6 +354,8 @@ unsafe impl Allocator for Shm {
             (*a.talc.get()).deallocate(ptr.as_ptr(), layout);
         }
         a.used.fetch_sub(layout.size(), Ordering::Relaxed);
+        a.allocated
+            .fetch_sub(chunk_bytes(layout.size()), Ordering::Relaxed);
     }
 }
 
@@ -424,5 +453,36 @@ impl Policy {
                 | Policy::VolatileRandom
                 | Policy::VolatileTtl
         )
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    /// `chunk_bytes` is what talc really spends: two blocks allocated back to
+    /// back from a fresh heap sit exactly that far apart. Guards the formula
+    /// against a talc upgrade that changes its chunk layout.
+    #[test]
+    fn chunk_bytes_is_the_distance_talc_puts_between_blocks() {
+        assert_eq!(chunk_bytes(1), 32);
+        assert_eq!(chunk_bytes(24), 32);
+        assert_eq!(chunk_bytes(25), 64);
+        for size in [1, 7, 8, 23, 24, 25, 31, 32, 33, 56, 57, 100, 4096, 70_000] {
+            let mut heap = vec![0u64; 1 << 15];
+            let mut talc = Talc::<Manual, DefaultBinning>::new(Manual);
+            let one = Layout::from_size_align(size, 8).unwrap();
+            let tiny = Layout::from_size_align(1, 8).unwrap();
+            // SAFETY: the heap is a live buffer this test owns for the whole
+            // of talc's use of it, and neither layout's size is zero.
+            let (a, b) = unsafe {
+                talc.claim(heap.as_mut_ptr().cast(), std::mem::size_of_val(&*heap))
+                    .expect("claim the test heap");
+                let a = talc.allocate(one).expect("first block");
+                let b = talc.allocate(tiny).expect("second block");
+                (a.as_ptr() as usize, b.as_ptr() as usize)
+            };
+            assert_eq!(b.abs_diff(a), chunk_bytes(size), "{size}-byte block");
+        }
     }
 }

@@ -20,7 +20,7 @@ pub mod lru;
 pub mod pack;
 pub mod zset;
 
-pub use db::{Copied, Db, ReapedFields, Score, pause_expiry, take_reaped};
+pub use db::{Copied, Db, Measured, ReapedFields, Score, pause_expiry, take_reaped};
 
 use allocator_api2::alloc::Allocator;
 use allocator_api2::vec::Vec;

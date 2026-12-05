@@ -451,6 +451,11 @@ impl<V: Held<A>, A: Allocator + Clone> Dict<V, A> {
                 }
             }
             _ => {
+                // Doubling, from one: a `Vec` would start at four pages,
+                // and most collections never have a second.
+                if self.pages.len() == self.pages.capacity() {
+                    self.pages.reserve_exact(self.pages.len().max(1));
+                }
                 let page = Page::new_in(self.alloc());
                 self.pages.push(page);
             }

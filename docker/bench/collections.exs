@@ -86,8 +86,9 @@ defmodule Shapes do
   def gen("set, 200 uuid members"),
     do: ~S[printf "SADD k:%d", i; for (j = 0; j < 200; j++) printf " 7f1c2a90-55e3-4c1b-9d2e-%012d", j; printf "\n"]
 
-  def gen("hash, 200 fields, 40-byte values"),
-    do: ~S[printf "HSET k:%d", i; for (j = 0; j < 200; j++) printf " field:%d value-%034d", j, j; printf "\n"]
+  # Past every hash-max-listpack-entries a config here sets, so a hash table.
+  def gen("hash, 1000 fields, 40-byte values"),
+    do: ~S[printf "HSET k:%d", i; for (j = 0; j < 1000; j++) printf " field:%d value-%034d", j, j; printf "\n"]
 
   def gen("sorted set, 200 uuid members"),
     do: ~S[printf "ZADD k:%d", i; for (j = 0; j < 200; j++) printf " %d 7f1c2a90-55e3-4c1b-9d2e-%012d", j, j; printf "\n"]
@@ -113,7 +114,7 @@ defmodule Shapes do
       {"list, 2000 items", 200},
       {"string, uuid key", 100_000},
       {"set, 200 uuid members", 2_000},
-      {"hash, 200 fields, 40-byte values", 2_000},
+      {"hash, 1000 fields, 40-byte values", 500},
       {"sorted set, 200 uuid members", 2_000}
     ]
 end

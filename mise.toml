@@ -321,6 +321,20 @@ run = [
   "elixir docker/bench/collections.exs",
 ]
 
+[tasks.memory-check]
+description = "Gate: bytes per key of each collection shape on the memory engine against docker/bench/memory-baseline.json (as CI)"
+run = [
+  "docker compose build -q postgres",
+  "elixir docker/bench/memory_check.exs",
+]
+
+[tasks.memory-baseline]
+description = "Re-record docker/bench/memory-baseline.json from this checkout, after a change meant to move memory per key"
+run = [
+  "docker compose build -q postgres",
+  "elixir docker/bench/memory_check.exs --update",
+]
+
 [tasks.bench-sqlapi]
 description = "Benchmark RESP vs redis.exec over SQL vs the same through PostgREST, with baselines (docker/bench/sqlapi.exs)"
 run = "elixir docker/bench/sqlapi.exs"

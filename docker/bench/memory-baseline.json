@@ -1,0 +1,24 @@
+{
+  "note": "Bytes per key per shape on the memory engine (db 0), from docker/bench/memory_check.exs. Regenerate with `mise run memory-baseline` when a change is meant to move these.",
+  "commit": "d9bda50",
+  "recorded_at": "2026-12-05",
+  "shapes": [
+    {"shape": "string", "keys": 100000, "allocated_per_key": 190, "used_per_key": 158, "encoding": "raw"},
+    {"shape": "hash, 5 fields", "keys": 100000, "allocated_per_key": 190, "used_per_key": 171, "encoding": "listpack"},
+    {"shape": "hash, 50 fields", "keys": 10000, "allocated_per_key": 962, "used_per_key": 928, "encoding": "listpack"},
+    {"shape": "set, 5 integers", "keys": 100000, "allocated_per_key": 158, "used_per_key": 126, "encoding": "intset"},
+    {"shape": "set, 5 strings", "keys": 100000, "allocated_per_key": 158, "used_per_key": 126, "encoding": "listpack"},
+    {"shape": "set, 200 strings", "keys": 2000, "allocated_per_key": 7748, "used_per_key": 7660, "encoding": "hashtable"},
+    {"shape": "sorted set, 5 members", "keys": 100000, "allocated_per_key": 190, "used_per_key": 170, "encoding": "listpack"},
+    {"shape": "list, 5 items", "keys": 100000, "allocated_per_key": 158, "used_per_key": 126, "encoding": "listpack"},
+    {"shape": "counter", "keys": 100000, "allocated_per_key": 94, "used_per_key": 94, "encoding": "int"},
+    {"shape": "string, 20 bytes", "keys": 100000, "allocated_per_key": 94, "used_per_key": 94, "encoding": "embstr"},
+    {"shape": "hash, 200 fields", "keys": 2000, "allocated_per_key": 1892, "used_per_key": 1880, "encoding": "listpack"},
+    {"shape": "sorted set, 200 members", "keys": 2000, "allocated_per_key": 18212, "used_per_key": 18052, "encoding": "skiplist"},
+    {"shape": "list, 2000 items", "keys": 200, "allocated_per_key": 26231, "used_per_key": 26136, "encoding": "quicklist"},
+    {"shape": "string, uuid key", "keys": 100000, "allocated_per_key": 147, "used_per_key": 147, "encoding": "embstr"},
+    {"shape": "set, 200 uuid members", "keys": 2000, "allocated_per_key": 15044, "used_per_key": 14926, "encoding": "hashtable"},
+    {"shape": "hash, 1000 fields, 40-byte values", "keys": 500, "allocated_per_key": 103044, "used_per_key": 102929, "encoding": "hashtable"},
+    {"shape": "sorted set, 200 uuid members", "keys": 2000, "allocated_per_key": 38308, "used_per_key": 32518, "encoding": "skiplist"}
+  ]
+}

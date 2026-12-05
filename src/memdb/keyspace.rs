@@ -17,7 +17,7 @@ use allocator_api2::alloc::Allocator;
 use allocator_api2::vec::Vec;
 
 use super::db::Value;
-use super::dict::{Dict, Key, Seed};
+use super::dict::{Dict, Held, Seed};
 
 const NONE: u32 = u32::MAX;
 
@@ -49,6 +49,9 @@ impl<A: Allocator + Clone> Entry<A> {
         self.deadline != 0 && self.deadline <= now
     }
 }
+
+/// An entry's value has its own allocations, none in the dictionary's pages.
+impl<A: Allocator + Clone> Held<A> for Entry<A> {}
 
 pub struct Keyspace<A: Allocator + Clone> {
     dict: Dict<Entry<A>, A>,
@@ -209,22 +212,31 @@ impl<A: Allocator + Clone> Keyspace<A> {
     }
 
     /// Remove the entry at position `i`, moving the last one into its place.
-    pub fn remove_at(&mut self, i: usize) -> (Key<A>, Entry<A>) {
+    pub fn remove_at(&mut self, i: usize) -> Entry<A> {
+        self.unlink(i, |d, i| d.remove_at(i))
+    }
+
+    /// [`Keyspace::remove_at`], with a copy of the key.
+    pub fn take_at(&mut self, i: usize) -> (std::vec::Vec<u8>, Entry<A>) {
+        self.unlink(i, |d, i| d.take_at(i))
+    }
+
+    fn unlink<R>(&mut self, i: usize, take: impl FnOnce(&mut Dict<Entry<A>, A>, usize) -> R) -> R {
         self.unindex(i);
         let last = self.dict.len() - 1;
-        let (k, e) = self.dict.remove_at(i);
+        let r = take(&mut self.dict, i);
         if i != last {
             let j = self.entry_at(i).vslot;
             if j != NONE {
                 self.volatile[j as usize] = i as u32;
             }
         }
-        (k, e)
+        r
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry<A>> {
         let i = self.position(key)?;
-        Some(self.remove_at(i).1)
+        Some(self.remove_at(i))
     }
 
     /// Keep only the entries `keep` accepts.

@@ -664,12 +664,48 @@ removing at its front moves up to 8 KB of it, where the `Deque` it replaced
 was O(1) at both ends. Redis's quicklist pays the same. That is the price of a
 large list taking 62% less memory.
 
-Not done here: a sorted set past its packing keeps each member twice (in its
-`Dict` and its ordered blocks; both are inline up to 22 bytes), and a member,
-field or element longer than 22 bytes past packing is still an allocation of
-its own. Packing those into one byte arena per collection would close most of
-what is left against Redis on large collections, at the cost of a new
-structure under `SSCAN`, `SPOP` and the random members.
+#### Longer strings in their page's bytes
+
+A string longer than the 22 bytes a slot holds was an allocation of its own,
+and talc takes an allocation at its length plus an 8-byte tag rounded up to
+32: a 36-byte UUID took 64. Most real keys are that long (`session:<uuid>`),
+and so are the members of the sets and hashes built from them. Each page of
+a `Dict` (1,024 slots) now owns a byte buffer, and a key, or a hash table's
+value, of 23 to 256 bytes is appended to it; the slot keeps its offset and
+length (`dict::Str::Span`). Longer strings keep an allocation of their own,
+whose overhead is then a sixth of them at most.
+
+- The buffer grows by a quarter, so its spare room averages an eighth; an
+  allocation of its own had wasted 24 bytes on average.
+- A string removed or replaced leaves its bytes behind. A page copies its
+  live strings into a buffer of their size once the dead bytes are half of
+  it. The copy is bounded by the page however large the database is, and no
+  slot moves, so a `SCAN` cursor holds across it.
+- A removal moves the last slot into the hole; when the hole is on another
+  page, the moved slot's strings are copied into that page's buffer. Room
+  for them is taken first, so a failed allocation changes nothing.
+
+The figure to compare with Redis is `allocator_allocated` (INFO memory):
+Redis's `used_memory` counts jemalloc's rounding, pg_redis's does not.
+
+| Bytes per key, allocator (`docker/bench/results/collections-arena.md`) | Before | Page bytes | Redis 7.2 |
+|---|---:|---:|---:|
+| string, UUID-length key | 158 | 147 | 120 |
+| set, 200 UUID members | 20,612 | 15,044 | 11,109 |
+| hash, 1,000 fields, 40-byte values | 123,780 | 103,044 | 95,986 |
+| sorted set, 200 UUID members | 43,876 | 38,308 | 24,739 |
+| set, 200 short members | 7,812 | 7,748 | 6,230 |
+
+`used_memory` rises slightly for long strings (3% on the large hash): it now
+counts the buffer's spare room, where it did not count the allocator's
+rounding. Speed did not drop: interleaved over five rounds, commands on UUID
+keys and members were 2-7% faster and the rest within the rig's noise
+(`collections-arena-interleaved.md`).
+
+Not done here: a sorted set past its packing still keeps each member twice,
+in its `Dict` (now in page bytes) and in its ordered blocks (inline up to 22
+bytes, an allocation of its own past that). That copy is most of what is
+left against Redis on sorted sets of long members.
 
 Speed did not move. Measured run against run, the two builds differed by up to
 13% either way on the same command, which is the rig's noise; interleaved, five

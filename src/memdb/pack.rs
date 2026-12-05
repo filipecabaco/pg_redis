@@ -23,7 +23,7 @@ use allocator_api2::alloc::Allocator;
 use allocator_api2::boxed::Box;
 use allocator_api2::vec::Vec;
 
-use super::dict::{Dict, Key, Seed};
+use super::dict::{Dict, Seed, Str};
 use super::encoding::Enc;
 use super::zset::ZSet;
 use crate::commands::{LexBound, ScoreBound};
@@ -259,7 +259,7 @@ pub enum Fields<A: Allocator + Clone> {
     Packed(Pack<A>),
     /// Boxed: a hash table is the rare large case, and inline it would make
     /// every key's value as wide as it is (`Value`).
-    Table(Box<Dict<Key<A>, A>, A>),
+    Table(Box<Dict<Str<A>, A>, A>),
 }
 
 impl<A: Allocator + Clone> Fields<A> {
@@ -310,7 +310,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 let value = read_at(&p.buf, at).1;
                 Some(read_at(&p.buf, value).0)
             }
-            Fields::Table(d) => d.get(field).map(|v| v.as_slice()),
+            Fields::Table(d) => d.get_str(field),
         }
     }
 
@@ -337,10 +337,7 @@ impl<A: Allocator + Clone> Fields<A> {
                     true
                 }
             },
-            Fields::Table(d) => {
-                let alloc = d.alloc();
-                d.insert(field, Key::new_in(value, alloc)).is_none()
-            }
+            Fields::Table(d) => d.insert_str(field, value),
         }
     }
 
@@ -357,7 +354,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 None => false,
             },
             Fields::Table(d) if ordered => d.remove_ordered(field).is_some(),
-            Fields::Table(d) => d.remove(field).is_some(),
+            Fields::Table(d) => d.delete(field),
         }
     }
 
@@ -368,7 +365,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 let mut e = p.iter();
                 Either::L(std::iter::from_fn(move || Some((e.next()?, e.next()?))))
             }
-            Fields::Table(d) => Either::R(d.iter().map(|(k, v)| (k, v.as_slice()))),
+            Fields::Table(d) => Either::R(d.iter_str()),
         }
     }
 
@@ -386,7 +383,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 }
                 0
             }
-            Fields::Table(d) => d.scan(cursor, count, |k, v| visit(k, v.as_slice())),
+            Fields::Table(d) => d.scan_str(cursor, count, visit),
         }
     }
 
@@ -395,8 +392,8 @@ impl<A: Allocator + Clone> Fields<A> {
         match (enc.is_packed(), &*self) {
             (true, Fields::Table(d)) => {
                 let mut p = Pack::new_in(d.alloc());
-                p.reserve(d.iter().map(|(k, v)| k.len() + v.len() + 4).sum());
-                for (k, v) in d.iter() {
+                p.reserve(d.iter_str().map(|(k, v)| k.len() + v.len() + 4).sum());
+                for (k, v) in d.iter_str() {
                     p.push(k);
                     p.push(v);
                 }
@@ -406,7 +403,7 @@ impl<A: Allocator + Clone> Fields<A> {
                 let alloc = p.buf.allocator().clone();
                 let mut d = Dict::new_in(seed, alloc.clone());
                 for (k, v) in self.iter() {
-                    d.insert(k, Key::new_in(v, alloc.clone()));
+                    d.insert_str(k, v);
                 }
                 *self = Fields::Table(Box::new_in(d, alloc));
             }

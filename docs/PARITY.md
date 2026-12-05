@@ -485,10 +485,13 @@ four commands return a page per call and a cursor, with Redis's guarantee that
 a full iteration returns every element present from its start to its end. No
 sorted index was needed. The dynahash tables the bullets below describe were
 replaced in phase 6 of [Storage policies](STORAGE.md#growable-shared-memory-phase-6):
-a keyspace, hash or set is now a `memdb::Dict`, whose entries sit in a dense
-`Vec` found through a hashbrown table, and a removal swaps the last entry into
-the hole or, in a listpack-encoded hash or set, moves the entries after it
-down one (`src/memdb/dict.rs`). An entry therefore only moves to a lower
+a keyspace, and a hash or set past its packing, is now a `memdb::Dict`, whose
+entries sit densely in pages of 1,024 found through a hashbrown table, and a
+removal swaps the last entry into the hole or, where a listpack's order must
+be kept, moves the entries after it down one (`src/memdb/dict.rs`). A small hash
+or set is one packed buffer, and a removal moves the entries after it down
+(`src/memdb/pack.rs`); `HSCAN` and `SSCAN` return it whole, as Redis returns a
+listpack. An entry therefore only moves to a lower
 position, so the memory half's cursor is a position, iterated from the top
 down, with no state and O(`COUNT`) per call. The durable half resumes after
 the last key returned, through the primary key index, and keeps that key in a

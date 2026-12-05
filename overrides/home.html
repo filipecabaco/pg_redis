@@ -242,6 +242,8 @@ SELECT redis.set_policy(0, 'memory+snapshot');</code></pre>
       <li>Keys and values up to 512 MB, as in Redis, and all 16 databases can be in memory at once.</li>
       <li>Past the limit, a write gets <code>OOM</code>, or keys are evicted per <code>maxmemory-policy</code>, with all eight of Redis's policies: <code>noeviction</code>, <code>allkeys-lru</code>, <code>allkeys-lfu</code>, <code>allkeys-random</code>, <code>volatile-lru</code>, <code>volatile-lfu</code>, <code>volatile-random</code> and <code>volatile-ttl</code>. LRU and LFU use Redis's sampled approximation and its 24-bit access clock, so <code>OBJECT IDLETIME</code> and <code>OBJECT FREQ</code> answer as in Redis. An evicted key raises the <code>evicted</code> event and a <code>CLIENT TRACKING</code> invalidation.</li>
       <li>A memory command holds its database's lock from start to finish, so a single command such as <code>INCR</code> is atomic. Scripts, <code>MULTI</code> and commands built from others, such as <code>ZUNIONSTORE</code>, hold the database for their whole run on every worker, as in Redis, while other databases keep running. Sorted sets keep an ordered index, so <code>ZRANGE</code>, <code>ZRANK</code> and <code>ZPOPMIN</code> don't scan.</li>
+      <li>Values are stored compactly, the way Redis encodes them. Small hashes, sets, sorted sets and lists are packed into one buffer, and long lists into a chain of packed 8 KB nodes. Strings of up to 46 bytes and integers sit inside the key's entry. Keys and hash values of up to 256 bytes go in a byte buffer shared by their page of keys, not in an allocation each. It still takes more memory than Redis: a set of 200 UUIDs takes about 15 KB against 11 KB in Redis 7.2, a counter or a small packed collection costs more too, and a sorted set keeps each member twice. <a href="{{ 'IMPLEMENTATION/#longer-strings-in-their-pages-bytes' | url }}">The measurements</a></li>
+      <li><code>INFO memory</code> reports <code>allocator_allocated</code>, what the allocator really holds, next to <code>used_memory</code>. From SQL, <code>redis.memory_top_keys(db, n)</code> lists the largest keys and <code>redis.memory_by_prefix(db, separator, depth)</code> adds them up per namespace, with the sizes <code>MEMORY USAGE</code> gives. <a href="{{ 'operations/#where-the-memory-goes' | url }}">Where the memory goes</a></li>
       <li>The memory engine's <code>unsafe</code> code is confined to one small module, <code>shm.rs</code>. Running out of memory returns <code>OOM</code> instead of crashing.</li>
     </ul>
   </div>
@@ -254,7 +256,12 @@ SELECT redis.set_policy(0, 'memory+snapshot');</code></pre>
 used_memory:604
 used_memory_peak:631
 maxmemory:16777216
-maxmemory_policy:allkeys-random</span></code></pre>
+maxmemory_policy:allkeys-random</span>
+
+<span class="c">-- which keys take it, from SQL</span>
+<span class="p">=#</span> SELECT * FROM redis.memory_top_keys(0, 10);
+<span class="p">=#</span> SELECT * FROM redis.memory_by_prefix(0, ':', 2);
+<span class="p">=#</span> SELECT redis.info('memory');</code></pre>
 </section>
 
 <section class="pr-section" id="throughput">
@@ -315,6 +322,43 @@ maxmemory_policy:allkeys-random</span></code></pre>
     <a href="{{ 'command-coverage/' | url }}">See every command</a>
     or <a href="{{ 'examples/' | url }}">examples: caches, sessions joined with SQL, queues, streams, pub/sub into tables</a>.
   </p>
+  <p class="pr-proof">
+    Eight frameworks run unchanged against it in CI, each on a memory and a logged database:
+    Sidekiq, Rails, Celery, RQ, Django, Laravel, Spring Boot and asynq.
+    <a href="{{ 'frameworks/' | url }}">What each one checks</a>
+  </p>
+</section>
+
+<section class="pr-section pr-sqlapi" id="sql">
+  <div>
+    <h2 class="pr-h2">Redis commands from SQL, and over HTTP</h2>
+    <p class="pr-sub">
+      <code>redis.exec</code> runs a Redis command from SQL and <code>redis.pipeline</code> runs
+      several, on the same data the Redis port serves. On a <code>logged</code> database the write
+      commits or rolls back with the caller's transaction, so a Redis key can change atomically
+      with a table.
+    </p>
+    <p class="pr-sub">
+      Anything that calls a PostgreSQL function can use them, PostgREST and Supabase's Data API
+      included. That gives the store an HTTP interface for edge functions, serverless code and
+      the browser. Callers are checked by <code>GRANT</code>: the functions are revoked from
+      <code>PUBLIC</code>, so you grant a narrow function of your own instead.
+    </p>
+    <a class="pr-btn pr-btn--primary" href="{{ 'sql-api/' | url }}">Redis from SQL and HTTP</a>
+  </div>
+<pre class="pr-code"><code><span class="c">-- one command; db defaults to 0</span>
+SELECT redis.exec(ARRAY['SET', 'greeting', 'hello']);  <span class="o">-- "OK"</span>
+SELECT redis.exec(ARRAY['INCR', 'visits'], 8);         <span class="o">-- 1, on db 8</span>
+
+<span class="c">-- several, errors as values</span>
+SELECT redis.pipeline('[["SET","a","1"],["INCR","a"]]');
+<span class="o">-- [{"result": "OK"}, {"result": 2}]</span>
+
+<span class="c">-- a Redis key and a row, both or neither</span>
+BEGIN;
+UPDATE plans SET tier = 'pro' WHERE org_id = 42;
+SELECT redis.exec(ARRAY['HSET', 'org:42', 'tier', 'pro'], 8);
+COMMIT;</code></pre>
 </section>
 
 <section class="pr-section pr-install">

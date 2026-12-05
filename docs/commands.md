@@ -25,7 +25,7 @@
 | `MSET key value [key value ...]` | Bulk upsert |
 | `DEL key [key ...]` | Delete keys, returns count deleted |
 | `EXISTS key [key ...]` | Returns count of existing keys |
-| `TOUCH key [key ...]` | Counts as `EXISTS` does; there is no LRU clock to refresh |
+| `TOUCH key [key ...]` | Counts as `EXISTS` does, and updates each key's access field ([The access clock](IMPLEMENTATION.md#the-access-clock)) |
 | `SETRANGE key offset value` | Overwrite from `offset`, padding the gap with NUL bytes; returns the new length |
 | `GETRANGE key start end` | Substring; negative indices count from the end, and both clamp |
 | <code>SETBIT key offset 0&#124;1</code> | Set a bit, growing the value to reach it; returns the bit as it was |
@@ -102,7 +102,9 @@ thresholds follow `CONFIG SET` of the `*-max-listpack-*` and
 `set-max-intset-entries` parameters. The same state decides the order the
 elements come back in: insertion order for a listpack, sorted for an intset.
 A string's and a list's encoding are worked out from the value. pg_redis
-stores none of those representations; it uses its own collections, or a
+stores none of those byte formats. The memory engine keeps its own along the
+same lines (a small collection packed into one buffer, an integer held as the
+number, a short string in the key's entry), and the logged databases a
 `bytea` column. A missing key answers nil. That is Redis's own reply for this
 command, though most commands give an error instead.
 

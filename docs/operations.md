@@ -246,7 +246,14 @@ type to compare it; `key_bytes` uses the index, so for one key in a large databa
 `memory` and `memory+snapshot` databases have no rows in tables. `redis.memory_keys(db)` reads
 one from shared memory, in the shape of `redis.keys`, without changing it: an expired key is
 skipped and not deleted, and no key's idle time or access frequency is touched. It walks the
-whole database, so it is for inspection, not for a hot path.
+whole database, so it is for inspection, not for a hot path. It returns every value, whoever
+wrote it, so it and the functions it reads, `redis.memory_entries` and `redis.memory_deadlines`,
+are not granted to `PUBLIC`. Grant them to the roles that may read the whole server:
+
+```sql
+GRANT EXECUTE ON FUNCTION redis.memory_keys(int), redis.memory_entries(int),
+  redis.memory_deadlines(int) TO ops;
+```
 
 ```sql
 SELECT key, type, value, expires_at FROM redis.memory_keys(0);

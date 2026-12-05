@@ -381,3 +381,10 @@ LANGUAGE sql STABLE AS $$
     LEFT JOIN redis.memory_deadlines($1) AS d(k, us) ON d.k = m.k
    GROUP BY m.k, m.t
 $$;
+
+-- These read every key and value of a memory database, whoever wrote them, so none is
+-- granted to PUBLIC, like redis.memory_top_keys and redis.exec: grant them to the roles
+-- that may read the whole server.
+REVOKE EXECUTE ON FUNCTION redis.memory_entries(integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION redis.memory_deadlines(integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION redis.memory_keys(integer) FROM PUBLIC;

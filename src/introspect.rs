@@ -558,6 +558,9 @@ mod tests {
             "redis.memory_top_keys(int, int)",
             "redis.memory_by_prefix(int, text, int)",
             "redis.info(text)",
+            "redis.memory_entries(int)",
+            "redis.memory_deadlines(int)",
+            "redis.memory_keys(int)",
         ] {
             assert_eq!(
                 Spi::get_one::<bool>(&format!(
